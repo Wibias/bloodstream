@@ -1,5 +1,28 @@
 namespace bs_dash
 
+@derive(Eq, Show)
+pub struct DashSegment {
+    pub seq: u64,
+    pub duration_ms: u64,
+    pub uri: str,
+}
+
+@derive(Eq, Show)
+pub struct DashTimelinePlaylist {
+    pub is_live: bool,
+    pub min_update_ms: u64,
+    pub init_uri: str,
+    pub segments: Vec<DashSegment>,
+}
+
+@derive(Eq, Show)
+pub struct TemplateParams {
+    pub rep_id: str,
+    pub bandwidth: u64,
+    pub number: u64,
+    pub time: u64,
+}
+
 @derive(Copy, Eq, Show)
 pub enum DashError {
     InvalidUrl,
@@ -158,6 +181,233 @@ pub fn parse_mpd_manifest(base_url: str, xml: str) -> Vec<bs_hls.StreamVariant> 
         })
     }
     out
+}
+
+pub fn substitute_template(template: str, params: TemplateParams) -> str {
+    let s1 = template.replace(r"$RepresentationID$", params.rep_id)
+    let s2 = s1.replace(r"$Bandwidth$", std.text.show(params.bandwidth))
+    let s3 = s2.replace(r"$Number$", std.text.show(params.number))
+    let s4 = s3.replace(r"$Time$", std.text.show(params.time))
+    s4.replace(r"$$", r"$")
+}
+
+priv fn parse_iso_duration_ms(raw: str) -> u64 {
+    let s = std.text.ascii_upper_str(raw.trim())
+    if !s.starts_with("PT") {
+        return 2000u64
+    }
+    let body = s[2..s.len()]
+    let sec_pos = body.find("S") catch { NotFound { .. } => body.len() }
+    if sec_pos < body.len() {
+        let dot = body[0..sec_pos].find(".") catch { NotFound { .. } => sec_pos }
+        let whole = parse_u64_or_zero(body[0..dot])
+        let frac_ms = if dot + 1 < sec_pos {
+            let frac = body[(dot + 1)..sec_pos]
+            let d0 = if frac.len() >= 1 && frac.byte(0) >= 48u8 && frac.byte(0) <= 57u8 { (frac.byte(0) - 48u8).to_u64() } else { 0u64 }
+            let d1 = if frac.len() >= 2 && frac.byte(1) >= 48u8 && frac.byte(1) <= 57u8 { (frac.byte(1) - 48u8).to_u64() } else { 0u64 }
+            let d2 = if frac.len() >= 3 && frac.byte(2) >= 48u8 && frac.byte(2) <= 57u8 { (frac.byte(2) - 48u8).to_u64() } else { 0u64 }
+            d0 * 100u64 + d1 * 10u64 + d2
+        } else {
+            0u64
+        }
+        let ms = whole * 1000u64 + frac_ms
+        return if ms < 500u64 { 500u64 } else { ms }
+    }
+    2000u64
+}
+
+pub fn parse_segment_timeline_mpd(
+    base_url: str,
+    xml: str,
+    target_rep_id: str,
+) -> DashTimelinePlaylist fails { DashError } {
+    let mpd_start = xml.find("<MPD") catch { NotFound { .. } => fail .BadManifest }
+    let mpd_end = xml.find_from(">", mpd_start) catch { NotFound { .. } => fail .BadManifest }
+    let mpd_tag = xml[mpd_start..(mpd_end + 1)]
+    let mpd_type = std.text.ascii_lower_str(xml_attr(mpd_tag, "type") ?? "static")
+    let is_live = mpd_type == "dynamic"
+    let min_update_ms = match xml_attr(mpd_tag, "minimumUpdatePeriod") {
+        .Some(v) => parse_iso_duration_ms(v)
+        .None => 2000u64
+    }
+
+    let chosen_rep_id = ""
+    let chosen_bw: u64 = 0u64
+    let tmpl_block = ""
+
+    let as_pos: u64 = 0u64
+    while as_pos < xml.len() {
+        let as_start = xml.find_from("<AdaptationSet", as_pos) catch { NotFound { .. } => break }
+        let as_close = xml.find_from("</AdaptationSet>", as_start) catch { NotFound { .. } => xml.len() }
+        let as_chunk = xml[as_start..as_close]
+        as_pos = as_close + 1
+
+        let as_tmpl_start = as_chunk.find("<SegmentTemplate") catch { NotFound { .. } => as_chunk.len() }
+        let as_tmpl_block = if as_tmpl_start < as_chunk.len() {
+            let close_st = as_chunk.find_from("</SegmentTemplate>", as_tmpl_start) catch {
+                NotFound { .. } => {
+                    let self_end = as_chunk.find_from(">", as_tmpl_start) catch { NotFound { .. } => as_tmpl_start }
+                    self_end + 1
+                }
+            }
+            if close_st > as_tmpl_start { as_chunk[as_tmpl_start..close_st].clone() } else { "" }
+        } else {
+            ""
+        }
+
+        let rep_pos: u64 = 0u64
+        while rep_pos < as_chunk.len() {
+            let r_start = as_chunk.find_from("<Representation", rep_pos) catch { NotFound { .. } => break }
+            let r_tag_end = as_chunk.find_from(">", r_start) catch { NotFound { .. } => break }
+            let r_tag = as_chunk[r_start..(r_tag_end + 1)]
+            let r_close = as_chunk.find_from("</Representation>", r_tag_end) catch { NotFound { .. } => r_tag_end + 1 }
+            let r_body = if r_close > r_tag_end { as_chunk[(r_tag_end + 1)..r_close] } else { "" }
+            rep_pos = r_close + 1
+
+            let rid = xml_attr(r_tag, "id") ?? ""
+            let rbw = parse_u64_or_zero(xml_attr(r_tag, "bandwidth") ?? "0")
+            let rw = parse_u64_or_zero(xml_attr(r_tag, "width") ?? "0")
+            let rh = parse_u64_or_zero(xml_attr(r_tag, "height") ?? "0")
+            let mime = std.text.ascii_lower_str(xml_attr(r_tag, "mimeType") ?? (xml_attr(as_chunk[0..as_chunk.len()], "mimeType") ?? ""))
+            let is_audio = mime.starts_with("audio/") || (rw == 0 && rh == 0 && target_rep_id.is_empty())
+
+            let matched = if !target_rep_id.is_empty() {
+                rid == target_rep_id
+            } else {
+                !is_audio
+            }
+            if !matched {
+                continue
+            }
+
+            let rep_tmpl_start = r_body.find("<SegmentTemplate") catch { NotFound { .. } => r_body.len() }
+            let candidate_tmpl = if rep_tmpl_start < r_body.len() {
+                let close_st = r_body.find_from("</SegmentTemplate>", rep_tmpl_start) catch {
+                    NotFound { .. } => {
+                        let self_end = r_body.find_from(">", rep_tmpl_start) catch { NotFound { .. } => rep_tmpl_start }
+                        self_end + 1
+                    }
+                }
+                if close_st > rep_tmpl_start { r_body[rep_tmpl_start..close_st].clone() } else { "" }
+            } else {
+                as_tmpl_block.clone()
+            }
+            if !candidate_tmpl.is_empty() && (chosen_rep_id.is_empty() || rbw > chosen_bw) {
+                chosen_rep_id = rid.clone()
+                chosen_bw = rbw
+                tmpl_block = candidate_tmpl
+                if !target_rep_id.is_empty() {
+                    break
+                }
+            }
+        }
+        if !target_rep_id.is_empty() && !tmpl_block.is_empty() {
+            break
+        }
+    }
+
+    if tmpl_block.is_empty() {
+        fail .BadManifest
+    }
+
+    let tmpl_tag_end = tmpl_block.find(">") catch { NotFound { .. } => fail .BadManifest }
+    let tmpl_tag = tmpl_block[0..(tmpl_tag_end + 1)]
+    let init_tmpl = xml_attr(tmpl_tag, "initialization") ?? ""
+    let media_tmpl = xml_attr(tmpl_tag, "media") ?? ""
+    if media_tmpl.is_empty() {
+        fail .BadManifest
+    }
+    let timescale = parse_u64_or_zero(xml_attr(tmpl_tag, "timescale") ?? "1")
+    let ts = if timescale == 0u64 { 1u64 } else { timescale }
+    let start_num = parse_u64_or_zero(xml_attr(tmpl_tag, "startNumber") ?? "1")
+    let fixed_dur = parse_u64_or_zero(xml_attr(tmpl_tag, "duration") ?? "0")
+
+    let init_uri = if init_tmpl.is_empty() {
+        ""
+    } else {
+        let sub = substitute_template(init_tmpl, TemplateParams {
+            rep_id: chosen_rep_id.clone(),
+            bandwidth: chosen_bw,
+            number: start_num,
+            time: 0u64,
+        })
+        bs_hls.resolve_url(base_url, sub)
+    }
+
+    let segments: Vec<DashSegment> = []
+    let cur_num = start_num
+    let cur_time: u64 = 0u64
+
+    let tl_start = tmpl_block.find("<SegmentTimeline") catch { NotFound { .. } => tmpl_block.len() }
+    if tl_start < tmpl_block.len() {
+        let s_pos = tl_start
+        while s_pos < tmpl_block.len() {
+            let s_open = tmpl_block.find_from("<S ", s_pos) catch { NotFound { .. } => break }
+            let s_end = tmpl_block.find_from(">", s_open) catch { NotFound { .. } => break }
+            let s_tag = tmpl_block[s_open..(s_end + 1)]
+            s_pos = s_end + 1
+
+            if xml_attr(s_tag, "t") is .Some(t_val) {
+                cur_time = parse_u64_or_zero(t_val)
+            }
+            let dur = parse_u64_or_zero(xml_attr(s_tag, "d") ?? "0")
+            if dur == 0u64 {
+                continue
+            }
+            let rep_count: u64 = match xml_attr(s_tag, "r") {
+                .Some(rv) => {
+                    let r_i = std.num.parse_i64(rv.trim()) catch {
+                        std.Malformed { .. } => 0i64
+                        std.Overflow { .. } => 0i64
+                    }
+                    if r_i < 0i64 { 0u64 } else { r_i.to_u64() }
+                }
+                .None => 0u64
+            }
+            let total_entries = rep_count + 1u64
+            let capped = if total_entries > 4096u64 { 4096u64 } else { total_entries }
+            let dur_ms = (dur * 1000u64) / ts
+            for _ in 0..capped {
+                let rel = substitute_template(media_tmpl, TemplateParams {
+                    rep_id: chosen_rep_id.clone(),
+                    bandwidth: chosen_bw,
+                    number: cur_num,
+                    time: cur_time,
+                })
+                segments.push(DashSegment {
+                    seq: cur_num,
+                    duration_ms: dur_ms,
+                    uri: bs_hls.resolve_url(base_url, rel),
+                })
+                cur_num += 1u64
+                cur_time += dur
+            }
+        }
+    } else if fixed_dur > 0u64 {
+        let dur_ms = (fixed_dur * 1000u64) / ts
+        let rel = substitute_template(media_tmpl, TemplateParams {
+            rep_id: chosen_rep_id.clone(),
+            bandwidth: chosen_bw,
+            number: cur_num,
+            time: 0u64,
+        })
+        segments.push(DashSegment {
+            seq: cur_num,
+            duration_ms: dur_ms,
+            uri: bs_hls.resolve_url(base_url, rel),
+        })
+    }
+
+    if segments.is_empty() {
+        fail .BadManifest
+    }
+
+    DashTimelinePlaylist {
+        is_live,
+        min_update_ms,
+        init_uri,
+        segments: move segments,
+    }
 }
 
 pub fn fetch_variants(input: str) -> Vec<bs_hls.StreamVariant> needs { bs_win.HttpClient } fails { DashError } {
