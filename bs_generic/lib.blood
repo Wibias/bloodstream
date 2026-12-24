@@ -69,6 +69,7 @@ pub fn parse_generic_m3u8(url: str, body: str) -> Vec<bs_hls.StreamVariant> fail
                 fps_millis: v.fps_millis,
                 is_audio_only: v.is_audio_only,
                 uri: bs_hls.resolve_url(url, v.uri),
+                audio_uri: if v.audio_uri.is_empty() { "" } else { bs_hls.resolve_url(url, v.audio_uri) },
             })
         }
         if resolved.is_empty() {
@@ -86,6 +87,7 @@ pub fn parse_generic_m3u8(url: str, body: str) -> Vec<bs_hls.StreamVariant> fail
         fps_millis: 0,
         is_audio_only: false,
         uri: url.clone(),
+        audio_uri: "",
     })
     single
 }

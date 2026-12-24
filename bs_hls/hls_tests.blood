@@ -13,6 +13,11 @@ test "parse_master_playlist and select_variant handle Twitch names" {
     assert select_variant(vars.view_of(), "1080p60") == .Some(0)
     assert select_variant(vars.view_of(), "720p60") == .Some(1)
     assert select_variant(vars.view_of(), "worst") == .Some(1)
+
+    let split = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aac\",NAME=\"English\",URI=\"audio_en.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080,AUDIO=\"aac\"\nvideo_1080p.m3u8\n"
+    let sv = parse_master_playlist(split)?
+    assert sv.len() == 1
+    assert sv[0].audio_uri == "audio_en.m3u8"
 }
 
 test "parse_media_playlist filters stitched ads and keeps prefetch" {
@@ -149,6 +154,7 @@ test "prop: select_variant best always picks highest non-audio bandwidth" (seed:
             fps_millis: 60000,
             is_audio_only: false,
             uri: "https://hls/v${i}.m3u8",
+            audio_uri: "",
         })
     }
     let .Some(idx) = select_variant(vars.view_of(), "best") else {

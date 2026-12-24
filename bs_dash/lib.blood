@@ -1,0 +1,173 @@
+namespace bs_dash
+
+@derive(Copy, Eq, Show)
+pub enum DashError {
+    InvalidUrl,
+    HttpStatus { code: u32 },
+    OsFailed { code: i64 },
+    BadManifest,
+}
+
+pub fn is_dash_url(input: str) -> bool {
+    let s = std.text.ascii_lower_str(input.trim())
+    if s.starts_with("dash://") {
+        return true
+    }
+    if !s.starts_with("http://") && !s.starts_with("https://") {
+        return false
+    }
+    let q = s.find("?") catch { NotFound { .. } => s.len() }
+    s[0..q].ends_with(".mpd")
+}
+
+pub fn normalize_dash_url(input: str) -> str fails { DashError } {
+    let s = input.trim()
+    if s.starts_with("dash://") {
+        let rest = s[7..s.len()]
+        if rest.starts_with("http://") || rest.starts_with("https://") {
+            return rest.clone()
+        }
+        return "https://${rest}"
+    }
+    if s.starts_with("http://") || s.starts_with("https://") {
+        return s.clone()
+    }
+    fail .InvalidUrl
+}
+
+priv fn xml_attr(tag: str, name: str) -> Option<str> {
+    let needle = "${name}=\""
+    let idx = tag.find(needle) catch { NotFound { .. } => return .None }
+    let start = idx + needle.len()
+    let end = tag.find_from("\"", start) catch { NotFound { .. } => return .None }
+    .Some(tag[start..end].clone())
+}
+
+priv fn xml_tag_text(block: str, tag_name: str) -> Option<str> {
+    let open = "<${tag_name}>"
+    let close = "</${tag_name}>"
+    let s_idx = block.find(open) catch { NotFound { .. } => return .None }
+    let start = s_idx + open.len()
+    let end = block.find_from(close, start) catch { NotFound { .. } => return .None }
+    .Some(block[start..end].trim().clone())
+}
+
+priv fn parse_u64_or_zero(s: str) -> u64 {
+    std.num.parse_u64(s.trim()) catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+}
+
+pub fn parse_mpd_manifest(base_url: str, xml: str) -> Vec<bs_hls.StreamVariant> fails { DashError } {
+    if !xml.contains("<MPD") {
+        fail .BadManifest
+    }
+
+    let video_vars: Vec<bs_hls.StreamVariant> = []
+    let best_audio_uri = ""
+    let best_audio_bw: u64 = 0
+
+    let pos: u64 = 0
+    while pos < xml.len() {
+        let rep_start = xml.find_from("<Representation", pos) catch {
+            NotFound { .. } => break
+        }
+        let tag_end = xml.find_from(">", rep_start) catch {
+            NotFound { .. } => break
+        }
+        let rep_tag = xml[rep_start..(tag_end + 1)]
+        let rep_close = xml.find_from("</Representation>", tag_end) catch {
+            NotFound { .. } => tag_end + 1
+        }
+        let body = if rep_close > tag_end { xml[(tag_end + 1)..rep_close] } else { "" }
+        pos = rep_close + 1
+
+        let bw = match xml_attr(rep_tag, "bandwidth") {
+            .Some(v) => parse_u64_or_zero(v)
+            .None => 0u64
+        }
+        let w = match xml_attr(rep_tag, "width") {
+            .Some(v) => parse_u64_or_zero(v)
+            .None => 0u64
+        }
+        let h = match xml_attr(rep_tag, "height") {
+            .Some(v) => parse_u64_or_zero(v)
+            .None => 0u64
+        }
+        let mime = std.text.ascii_lower_str(xml_attr(rep_tag, "mimeType") ?? "")
+        let is_audio = mime.starts_with("audio/") || (w == 0 && h == 0)
+        let raw_uri = xml_tag_text(body, "BaseURL") ?? ""
+        let resolved_uri = if raw_uri.is_empty() {
+            base_url.clone()
+        } else {
+            bs_hls.resolve_url(base_url, raw_uri)
+        }
+
+        if is_audio {
+            if bw >= best_audio_bw && !raw_uri.is_empty() {
+                best_audio_bw = bw
+                best_audio_uri = resolved_uri.clone()
+            }
+            video_vars.push(bs_hls.StreamVariant {
+                name: "audio_only",
+                bandwidth: bw,
+                width: 0,
+                height: 0,
+                fps_millis: 0,
+                is_audio_only: true,
+                uri: resolved_uri,
+                audio_uri: "",
+            })
+        } else {
+            let name = if h > 0 { "${h}p" } else { "video" }
+            video_vars.push(bs_hls.StreamVariant {
+                name,
+                bandwidth: bw,
+                width: w,
+                height: h,
+                fps_millis: 0,
+                is_audio_only: false,
+                uri: resolved_uri,
+                audio_uri: "",
+            })
+        }
+    }
+
+    if video_vars.is_empty() {
+        fail .BadManifest
+    }
+
+    let out: Vec<bs_hls.StreamVariant> = []
+    for i in 0..video_vars.len() {
+        let v = video_vars[i]
+        let a_uri = if !v.is_audio_only && !best_audio_uri.is_empty() {
+            best_audio_uri.clone()
+        } else {
+            ""
+        }
+        out.push(bs_hls.StreamVariant {
+            name: v.name.clone(),
+            bandwidth: v.bandwidth,
+            width: v.width,
+            height: v.height,
+            fps_millis: v.fps_millis,
+            is_audio_only: v.is_audio_only,
+            uri: v.uri.clone(),
+            audio_uri: a_uri,
+        })
+    }
+    out
+}
+
+pub fn fetch_variants(input: str) -> Vec<bs_hls.StreamVariant> needs { bs_win.HttpClient } fails { DashError } {
+    let url = normalize_dash_url(input)?
+    let resp = bs_win.HttpClient.get_text(url, "") catch {
+        bs_win.OsError.Win32 { code } => fail .OsFailed { code }
+        bs_win.OsError.InvalidUtf8 => fail .BadManifest
+    }
+    if resp.status != 200u32 {
+        fail .HttpStatus { code: resp.status }
+    }
+    parse_mpd_manifest(url, resp.body)?
+}

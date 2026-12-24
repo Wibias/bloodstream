@@ -4,6 +4,7 @@ Package {
     entry: "bs_cli.main"
     deps: [
         Dep { name: "bs_hls" }
+        Dep { name: "bs_dash" }
         Dep { name: "bs_generic" }
         Dep { name: "bs_twitch" }
         Dep { name: "bs_kick" }
