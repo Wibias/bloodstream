@@ -29,3 +29,69 @@ test "parse_media_playlist filters stitched ads and keeps prefetch" {
     assert live[1].seq == 102
     assert live[2].seq == 103
 }
+
+test "resolve_url handles absolute, protocol-relative, root-relative, and directory-relative URIs" {
+    let base = "https://cdn.example.com/live/ch1/master.m3u8?token=abc"
+    assert resolve_url(base, "https://other.example.com/a.ts") == "https://other.example.com/a.ts"
+    assert resolve_url(base, "//edge.example.com/b.ts") == "https://edge.example.com/b.ts"
+    assert resolve_url(base, "/root/c.ts") == "https://cdn.example.com/root/c.ts"
+    assert resolve_url(base, "sub/d.ts") == "https://cdn.example.com/live/ch1/sub/d.ts"
+}
+
+test "prop: filter_live_segments with skip_ads never emits ads and is strictly increasing" (seed: u64, mut t: std.Tape) {
+    let base_seq = t.uint_span(1, 50000)
+    let count = t.uint_span(1, 16)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:")
+    buf.push_u64(base_seq)
+    buf.push_str("\n")
+    for i in 0..count {
+        if t.bool() {
+            buf.push_str("#EXTINF:2.000,Amazon|ad\nhttps://edge.ttvnw.net/seg_")
+        } else {
+            buf.push_str("#EXTINF:2.000,live\nhttps://edge.ttvnw.net/seg_")
+        }
+        buf.push_u64(base_seq + i)
+        buf.push_str(".ts\n")
+    }
+    let text = buf.to_str()?
+    let pl = parse_media_playlist(text)?
+    let after = base_seq + t.uint_span(0, count)
+    let filtered = filter_live_segments(pl.segments.view_of(), SegmentFilter {
+        skip_ads: true,
+        after_seq: after,
+        include_prefetch: true,
+    })
+    let prev = after
+    for i in 0..filtered.len() {
+        assert !filtered[i].is_ad
+        assert filtered[i].seq > prev
+        prev = filtered[i].seq
+    }
+}
+
+test "prop: select_variant best always picks highest non-audio bandwidth" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(1, 8)
+    let vars: Vec<StreamVariant> = []
+    let max_bw: u64 = 0
+    for i in 0..n {
+        let bw = t.uint_span(100000, 10000000)
+        if bw > max_bw {
+            max_bw = bw
+        }
+        vars.push(StreamVariant {
+            name: "q${i}",
+            bandwidth: bw,
+            width: 1920,
+            height: 1080,
+            fps_millis: 60000,
+            is_audio_only: false,
+            uri: "https://hls/v${i}.m3u8",
+        })
+    }
+    let .Some(idx) = select_variant(vars.view_of(), "best") else {
+        assert false
+        return
+    }
+    assert vars[idx].bandwidth == max_bw
+}
