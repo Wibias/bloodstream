@@ -2,6 +2,7 @@ Workspace {
     members: [
         "bs_win",
         "bs_hls",
+        "bs_dash",
         "bs_generic",
         "bs_twitch",
         "bs_kick",

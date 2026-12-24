@@ -113,6 +113,7 @@ pub fn fetch_variants(input: str) -> Vec<bs_hls.StreamVariant> needs { bs_win.Ht
             fps_millis: v.fps_millis,
             is_audio_only: v.is_audio_only,
             uri: bs_hls.resolve_url(pb_url, v.uri),
+            audio_uri: if v.audio_uri.is_empty() { "" } else { bs_hls.resolve_url(pb_url, v.audio_uri) },
         })
     }
     resolved

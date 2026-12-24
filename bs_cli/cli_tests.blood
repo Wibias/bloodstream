@@ -165,3 +165,10 @@ test "parse_args handles HTTP proxy/headers/cookies/timeout, passthrough, contin
     let cmd = build_passthrough_cmdline("mpv", "--hwdec=auto", "https://edge/1080.m3u8")
     assert cmd == "mpv --hwdec=auto \"https://edge/1080.m3u8\""
 }
+
+test "detect_plugin routes DASH .mpd and build_ffmpeg_mux_cmdline formats separate audio mux" {
+    assert detect_plugin("https://cdn.example.com/live/manifest.mpd", .Auto) == .Dash
+    assert detect_plugin("dash://cdn.example.com/stream.mpd", .Auto) == .Dash
+    let mux = build_ffmpeg_mux_cmdline("ffmpeg", "https://v.m3u8", "https://a.m3u8", "out.ts")
+    assert mux == "ffmpeg -loglevel error -i \"https://v.m3u8\" -i \"https://a.m3u8\" -c copy -y -f mpegts \"out.ts\""
+}

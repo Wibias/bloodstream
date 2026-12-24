@@ -12,6 +12,8 @@ pub struct StreamVariant {
     pub fps_millis: u64,
     pub is_audio_only: bool,
     pub uri: str,
+    // Separate audio playlist/track URI from `#EXT-X-MEDIA:TYPE=AUDIO` or DASH (empty when muxed)
+    pub audio_uri: str,
 }
 
 @derive(Eq, Show)
@@ -258,12 +260,14 @@ pub fn parse_master_playlist(text: str) -> Vec<StreamVariant> fails { HlsError }
 
     let variants: Vec<StreamVariant> = []
     let media_names = Map.new<str, str>()
+    let audio_uris = Map.new<str, str>()
     let pending_name = ""
     let pending_bw: u64 = 0
     let pending_w: u64 = 0
     let pending_h: u64 = 0
     let pending_fps: u64 = 0
     let pending_audio = false
+    let pending_audio_uri = ""
     let has_pending = false
 
     for i in 1..lines.len() {
@@ -273,9 +277,17 @@ pub fn parse_master_playlist(text: str) -> Vec<StreamVariant> fails { HlsError }
         }
         if line.starts_with("#EXT-X-MEDIA:") {
             let attrs = line[13..line.len()]
+            let mtype = std.text.ascii_upper_str(find_attr(attrs, "TYPE") ?? "")
             if find_attr(attrs, "GROUP-ID") is .Some(gid) {
                 if find_attr(attrs, "NAME") is .Some(name) {
-                    media_names.insert(gid, name)
+                    media_names.insert(gid.clone(), name)
+                }
+                if mtype == "AUDIO" {
+                    if find_attr(attrs, "URI") is .Some(auri) {
+                        if !auri.is_empty() && !audio_uris.contains(gid) {
+                            audio_uris.insert(gid, auri)
+                        }
+                    }
                 }
             }
         } else if line.starts_with("#EXT-X-STREAM-INF:") {
@@ -298,6 +310,11 @@ pub fn parse_master_playlist(text: str) -> Vec<StreamVariant> fails { HlsError }
                 .None => 0u64
             }
             let video_id = find_attr(attrs, "VIDEO") ?? ""
+            let audio_id = find_attr(attrs, "AUDIO") ?? ""
+            pending_audio_uri = match audio_uris.lookup(audio_id) {
+                .Some(u) => u
+                .None => ""
+            }
             pending_audio = video_id == "audio_only" || (pending_w == 0 && pending_h == 0 && video_id.is_empty())
             pending_name = match media_names.lookup(video_id) {
                 .Some(n) => n
@@ -313,6 +330,7 @@ pub fn parse_master_playlist(text: str) -> Vec<StreamVariant> fails { HlsError }
                 fps_millis: pending_fps,
                 is_audio_only: pending_audio,
                 uri: line.clone(),
+                audio_uri: pending_audio_uri.clone(),
             })
             has_pending = false
         }

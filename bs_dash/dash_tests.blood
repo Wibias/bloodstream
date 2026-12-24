@@ -1,0 +1,19 @@
+namespace bs_dash
+
+test "is_dash_url and normalize_dash_url recognize .mpd and dash:// URLs" {
+    assert is_dash_url("https://cdn.example.com/live/manifest.mpd?token=1")
+    assert is_dash_url("dash://cdn.example.com/vod/stream.mpd")
+    assert !is_dash_url("https://twitch.tv/forsen")
+    assert normalize_dash_url("dash://cdn.example.com/vod/stream.mpd")? == "https://cdn.example.com/vod/stream.mpd"
+}
+
+test "parse_mpd_manifest extracts video and separate audio BaseURL representations" {
+    let xml = "<MPD type=\"static\"><Period><AdaptationSet mimeType=\"video/mp4\"><Representation id=\"v1080\" mimeType=\"video/mp4\" bandwidth=\"5000000\" width=\"1920\" height=\"1080\"><BaseURL>video_1080p.mp4</BaseURL></Representation></AdaptationSet><AdaptationSet mimeType=\"audio/mp4\"><Representation id=\"a128\" mimeType=\"audio/mp4\" bandwidth=\"128000\"><BaseURL>audio_128k.m4a</BaseURL></Representation></AdaptationSet></Period></MPD>"
+    let vars = parse_mpd_manifest("https://cdn.example.com/vod/manifest.mpd", xml)?
+    assert vars.len() == 2
+    assert vars[0].name == "1080p"
+    assert vars[0].uri == "https://cdn.example.com/vod/video_1080p.mp4"
+    assert vars[0].audio_uri == "https://cdn.example.com/vod/audio_128k.m4a"
+    assert vars[1].is_audio_only
+    assert vars[1].uri == "https://cdn.example.com/vod/audio_128k.m4a"
+}

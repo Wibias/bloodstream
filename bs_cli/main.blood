@@ -18,6 +18,7 @@ pub enum PluginKind {
     Kick,
     YouTube,
     GenericHls,
+    Dash,
 }
 
 @derive(std.Json, Eq, Show)
@@ -55,6 +56,7 @@ pub struct CliOptions {
     pub plugin: PluginKind,
     pub player: str,
     pub player_args: str,
+    pub ffmpeg_path: str,
     pub http_interface: str,
     pub http_port: u32,
     pub http_continuous: bool,
@@ -93,6 +95,7 @@ pub fn default_options() -> CliOptions {
         plugin: .Auto,
         player: "mpv",
         player_args: "",
+        ffmpeg_path: "ffmpeg",
         http_interface: "127.0.0.1",
         http_port: 8080u32,
         http_continuous: false,
@@ -151,6 +154,9 @@ pub fn detect_plugin(input: str, override_kind: PluginKind) -> PluginKind {
     if override_kind != .Auto {
         return override_kind
     }
+    if bs_dash.is_dash_url(input) {
+        return .Dash
+    }
     if bs_generic.is_hls_url(input) {
         return .GenericHls
     }
@@ -169,6 +175,7 @@ priv fn parse_plugin_name(name: str) -> PluginKind {
     if low == "kick" { return .Kick }
     if low == "youtube" || low == "yt" { return .YouTube }
     if low == "hls" || low == "m3u8" || low == "generic" { return .GenericHls }
+    if low == "dash" || low == "mpd" { return .Dash }
     .Auto
 }
 
@@ -178,6 +185,7 @@ priv fn plugin_label(kind: PluginKind) -> str {
         .Kick => "kick"
         .YouTube => "youtube"
         .GenericHls => "hls"
+        .Dash => "dash"
         .Auto => "auto"
     }
 }
@@ -473,6 +481,16 @@ pub fn parse_args(args: [str]) -> CliOptions {
             let v = if has_inline { inline_val } else if i + 1 < args.len() { args[i + 1] } else { "" }
             opts.plugin = parse_plugin_name(v)
             i += if has_inline || i + 1 >= args.len() { 1 } else { 2 }
+        } else if a == "--ffmpeg-ffmpeg" {
+            if has_inline {
+                opts.ffmpeg_path = inline_val.clone()
+                i += 1
+            } else if i + 1 < args.len() {
+                opts.ffmpeg_path = args[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
         } else if a == "--player" || a == "-p" {
             if has_inline {
                 opts.player = inline_val.clone()
@@ -557,6 +575,20 @@ pub fn build_passthrough_cmdline(player: str, player_args: str, url: str) -> str
     }
 }
 
+pub fn build_ffmpeg_mux_cmdline(ffmpeg: str, video_url: str, audio_url: str, output_file: str) -> str {
+    let ff = if ffmpeg.contains(" ") && !ffmpeg.starts_with("\"") {
+        "\"${ffmpeg}\""
+    } else {
+        ffmpeg.clone()
+    }
+    let target = if output_file.is_empty() {
+        "-f mpegts -"
+    } else {
+        "-y -f mpegts \"${output_file}\""
+    }
+    "${ff} -loglevel error -i \"${video_url}\" -i \"${audio_url}\" -c copy ${target}"
+}
+
 pub fn format_extra_http_headers(headers: [str], cookies: [str]) -> str {
     let out = ""
     for i in 0..headers.len() {
@@ -618,7 +650,8 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_line("  --retry-open <N>                  Retry transient open failures N times (default: 1)")?
     print_line("  --stream-url                      Print resolved HLS variant playlist URL")?
     print_line("  --list-streams                    List available qualities for the stream")?
-    print_line("  --plugin <NAME>                   Force plugin: twitch | kick | youtube | hls")?
+    print_line("  --plugin <NAME>                   Force plugin: twitch | kick | youtube | hls | dash")?
+    print_line("  --ffmpeg-ffmpeg <PATH>            Path to ffmpeg for separate audio+video muxing")?
     print_line("  --twitch-low-latency              Enable fast_bread & Twitch prefetch segments")?
     print_line("  --twitch-supported-codecs <LIST>  Request codecs (e.g. h264,h265,av1)")?
     print_line("  --twitch-api-header <KEY=VAL>     Pass Twitch API header (e.g. Authorization=OAuth ...)")?
@@ -693,6 +726,15 @@ priv fn resolve_variants(
             let v = bs_generic.fetch_variants(opts.url_or_channel) catch {
                 e => {
                     bs_win.StreamIo.log_err("[bloodstream:hls] Failed to load M3U8: ${e}")
+                    return .None
+                }
+            }
+            .Some(move v)
+        }
+        .Dash => {
+            let v = bs_dash.fetch_variants(opts.url_or_channel) catch {
+                e => {
+                    bs_win.StreamIo.log_err("[bloodstream:dash] Failed to load MPD: ${e}")
                     return .None
                 }
             }
@@ -1283,9 +1325,27 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     }
 
     if opts.mode == .Passthrough {
-        let cmdline = build_passthrough_cmdline(opts.player, opts.player_args, chosen.uri)
+        let extra_audio = if chosen.audio_uri.is_empty() {
+            opts.player_args.clone()
+        } else {
+            let pa = opts.player_args.trim()
+            if pa.is_empty() {
+                "--audio-file=\"${chosen.audio_uri}\""
+            } else {
+                "${pa} --audio-file=\"${chosen.audio_uri}\""
+            }
+        }
+        let cmdline = build_passthrough_cmdline(opts.player, extra_audio, chosen.uri)
         log_info(opts.quiet, "[bloodstream:${plugin_label(kind)}] Passthrough: ${cmdline}")
         let rc = bs_win.StreamIo.run_player_direct(cmdline)
+        return if rc == 0i32 { 0u8 } else { 1u8 }
+    }
+
+    if !chosen.audio_uri.is_empty() && (opts.mode == .File || opts.mode == .Stdout) {
+        let out_target = if opts.mode == .File { opts.output_path.clone() } else { "" }
+        let mux_cmd = build_ffmpeg_mux_cmdline(opts.ffmpeg_path, chosen.uri, chosen.audio_uri, out_target)
+        log_info(opts.quiet, "[bloodstream:${plugin_label(kind)}] Muxing separate audio+video via ffmpeg")
+        let rc = bs_win.StreamIo.run_player_direct(mux_cmd)
         return if rc == 0i32 { 0u8 } else { 1u8 }
     }
 
