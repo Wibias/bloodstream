@@ -1,0 +1,18 @@
+namespace bs_youtube
+
+test "is_youtube_url and normalize_watch_url handle watch, live, youtu.be, and @handle" {
+    assert is_youtube_url("https://www.youtube.com/watch?v=jfKfPfyJRdk")
+    assert is_youtube_url("https://youtu.be/jfKfPfyJRdk")
+    assert is_youtube_url("https://www.youtube.com/@LofiGirl/live")
+    assert !is_youtube_url("https://twitch.tv/forsen")
+
+    assert normalize_watch_url("https://youtu.be/jfKfPfyJRdk?si=1")? == "https://www.youtube.com/watch?v=jfKfPfyJRdk"
+    assert normalize_watch_url("https://www.youtube.com/live/jfKfPfyJRdk")? == "https://www.youtube.com/watch?v=jfKfPfyJRdk"
+    assert normalize_watch_url("https://www.youtube.com/@LofiGirl/live")? == "https://www.youtube.com/@LofiGirl/live"
+}
+
+test "extract_hls_manifest_url extracts and unescapes hlsManifestUrl from player JSON" {
+    let html = r#"<html><script>var ytInitialPlayerResponse = {"streamingData":{"hlsManifestUrl":"https:\/\/manifest.googlevideo.com\/api\/manifest\/hls_variant\/expire\/123\u0026id=abc\/file\/index.m3u8"}};</script></html>"#
+    let url = extract_hls_manifest_url(html)?
+    assert url == "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/123&id=abc/file/index.m3u8"
+}

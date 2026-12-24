@@ -1,0 +1,31 @@
+namespace bs_hls
+
+test "url_encode encodes JSON token characters safely" {
+    assert url_encode("abc-123_.~") == "abc-123_.~"
+    assert url_encode("{\"a\":\"b\"}") == "%7B%22a%22%3A%22b%22%7D"
+}
+
+test "parse_master_playlist and select_variant handle Twitch names" {
+    let m = "#EXTM3U\n#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"chunked\",NAME=\"1080p60 (source)\"\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,FRAME-RATE=60.0,VIDEO=\"chunked\"\nhttps://edge/1080.m3u8\n#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"720p60\",NAME=\"720p60\"\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,FRAME-RATE=60.0,VIDEO=\"720p60\"\nhttps://edge/720.m3u8\n"
+    let vars = parse_master_playlist(m)?
+    assert vars.len() == 2
+    assert select_variant(vars.view_of(), "best") == .Some(0)
+    assert select_variant(vars.view_of(), "1080p60") == .Some(0)
+    assert select_variant(vars.view_of(), "720p60") == .Some(1)
+    assert select_variant(vars.view_of(), "worst") == .Some(1)
+}
+
+test "parse_media_playlist filters stitched ads and keeps prefetch" {
+    let p = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:2.0,live\nhttps://edge/100.ts\n#EXT-X-DATERANGE:CLASS=\"twitch-stitched-ad\"\n#EXTINF:2.0,Amazon|ad\nhttps://edge/ad101.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2.0,live\nhttps://edge/102.ts\n#EXT-X-TWITCH-PREFETCH:https://edge/103.ts\n"
+    let pl = parse_media_playlist(p)?
+    assert pl.has_ad_break
+    let live = filter_live_segments(pl.segments.view_of(), SegmentFilter {
+        skip_ads: true,
+        after_seq: 99,
+        include_prefetch: true,
+    })
+    assert live.len() == 3
+    assert live[0].seq == 100
+    assert live[1].seq == 102
+    assert live[2].seq == 103
+}

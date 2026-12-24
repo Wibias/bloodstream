@@ -1,0 +1,102 @@
+namespace bs_generic
+
+// Generic HLS (.m3u8) extractor supporting direct HTTP/HTTPS M3U8 URLs
+// as well as Streamlink's `hls://` and `hlsvariant://` prefixes.
+
+@derive(Copy, Eq, Show)
+pub enum GenericError {
+    InvalidUrl,
+    HttpStatus { code: u32 },
+    OsFailed { code: i64 },
+    BadPlaylist,
+}
+
+pub fn is_hls_url(input: str) -> bool {
+    let s = std.text.ascii_lower_str(input.trim())
+    if s.starts_with("hls://") || s.starts_with("hlsvariant://") {
+        return true
+    }
+    if !s.starts_with("http://") && !s.starts_with("https://") {
+        return false
+    }
+    let q = s.find("?") catch { NotFound { .. } => s.len() }
+    let path = s[0..q]
+    path.ends_with(".m3u8") || path.ends_with(".m3u")
+}
+
+pub fn normalize_hls_url(input: str) -> str fails { GenericError } {
+    let s = input.trim()
+    if s.starts_with("hlsvariant://") {
+        let rest = s[13..s.len()]
+        if rest.starts_with("http://") || rest.starts_with("https://") {
+            return rest.clone()
+        }
+        return "https://${rest}"
+    }
+    if s.starts_with("hls://") {
+        let rest = s[6..s.len()]
+        if rest.starts_with("http://") || rest.starts_with("https://") {
+            return rest.clone()
+        }
+        return "https://${rest}"
+    }
+    if s.starts_with("http://") || s.starts_with("https://") {
+        return s.clone()
+    }
+    fail .InvalidUrl
+}
+
+pub fn parse_generic_m3u8(url: str, body: str) -> Vec<bs_hls.StreamVariant> fails { GenericError } {
+    let trimmed = body.trim()
+    if !trimmed.starts_with("#EXTM3U") {
+        fail .BadPlaylist
+    }
+    // Master playlist: contains #EXT-X-STREAM-INF
+    if trimmed.contains("#EXT-X-STREAM-INF:") {
+        let raw_vars = bs_hls.parse_master_playlist(trimmed) catch {
+            bs_hls.HlsError.NotM3u8 => fail .BadPlaylist
+            bs_hls.HlsError.EmptyPlaylist => fail .BadPlaylist
+        }
+        let resolved: Vec<bs_hls.StreamVariant> = []
+        for i in 0..raw_vars.len() {
+            let v = raw_vars[i]
+            resolved.push(bs_hls.StreamVariant {
+                name: v.name.clone(),
+                bandwidth: v.bandwidth,
+                width: v.width,
+                height: v.height,
+                fps_millis: v.fps_millis,
+                is_audio_only: v.is_audio_only,
+                uri: bs_hls.resolve_url(url, v.uri),
+            })
+        }
+        if resolved.is_empty() {
+            fail .BadPlaylist
+        }
+        return resolved
+    }
+    // Direct media playlist: wrap as single "live" variant
+    let single: Vec<bs_hls.StreamVariant> = []
+    single.push(bs_hls.StreamVariant {
+        name: "live",
+        bandwidth: 0,
+        width: 0,
+        height: 0,
+        fps_millis: 0,
+        is_audio_only: false,
+        uri: url.clone(),
+    })
+    single
+}
+
+pub fn fetch_variants(input: str) -> Vec<bs_hls.StreamVariant> needs { bs_win.HttpClient } fails { GenericError } {
+    let url = normalize_hls_url(input)?
+    let resp = bs_win.HttpClient.get_text(url, "") catch {
+        bs_win.OsError.Win32 { code } => fail .OsFailed { code }
+        bs_win.OsError.InvalidUtf8 => fail .BadPlaylist
+    }
+    if resp.status != 200u32 {
+        fail .HttpStatus { code: resp.status }
+    }
+    parse_generic_m3u8(url, resp.body)?
+}

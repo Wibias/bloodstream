@@ -1,0 +1,269 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winhttp.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+static wchar_t *utf8_to_wide(const uint8_t *src, size_t len) {
+    if (!src && len > 0) return NULL;
+    if (len == 0) {
+        return (wchar_t *)calloc(1, sizeof(wchar_t));
+    }
+    int needed = MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)len, NULL, 0);
+    if (needed <= 0) return NULL;
+    wchar_t *out = (wchar_t *)calloc((size_t)needed + 1, sizeof(wchar_t));
+    if (!out) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)len, out, needed) <= 0) {
+        free(out);
+        return NULL;
+    }
+    out[needed] = L'\0';
+    return out;
+}
+
+// Persistent WinHTTP session for connection pooling & TLS session reuse.
+static HINTERNET g_session = NULL;
+
+static HINTERNET get_session(void) {
+    if (!g_session) {
+        g_session = WinHttpOpen(
+            L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Bloodstream/0.1",
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0
+        );
+        if (g_session) {
+            WinHttpSetTimeouts(g_session, 10000, 10000, 10000, 20000);
+        }
+    }
+    return g_session;
+}
+
+int64_t bs_http_request(
+    const uint8_t *method, size_t method_len,
+    const uint8_t *url, size_t url_len,
+    const uint8_t *headers, size_t headers_len,
+    const uint8_t *body, size_t body_len,
+    uint32_t *out_status,
+    uint8_t *out_buf, size_t out_cap
+) {
+    if (!out_status) return -1;
+    *out_status = 0;
+
+    wchar_t *wmethod = utf8_to_wide(method, method_len);
+    wchar_t *wurl = utf8_to_wide(url, url_len);
+    wchar_t *wheaders = (headers_len > 0) ? utf8_to_wide(headers, headers_len) : NULL;
+    if (!wmethod || !wurl) {
+        free(wmethod);
+        free(wurl);
+        free(wheaders);
+        return -(int64_t)ERROR_INVALID_PARAMETER;
+    }
+
+    URL_COMPONENTS uc;
+    memset(&uc, 0, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host_buf[256];
+    wchar_t path_buf[8192];
+    uc.lpszHostName = host_buf;
+    uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path_buf;
+    uc.dwUrlPathLength = 8192;
+
+    if (!WinHttpCrackUrl(wurl, 0, 0, &uc)) {
+        DWORD err = GetLastError();
+        free(wmethod);
+        free(wurl);
+        free(wheaders);
+        return -(int64_t)err;
+    }
+    free(wurl);
+
+    HINTERNET hSession = get_session();
+    if (!hSession) {
+        DWORD err = GetLastError();
+        free(wmethod);
+        free(wheaders);
+        return -(int64_t)err;
+    }
+
+    HINTERNET hConnect = NULL;
+    HINTERNET hRequest = NULL;
+    int64_t result = -1;
+
+    hConnect = WinHttpConnect(hSession, host_buf, uc.nPort, 0);
+    if (!hConnect) { result = -(int64_t)GetLastError(); goto cleanup; }
+
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    hRequest = WinHttpOpenRequest(
+        hConnect,
+        wmethod,
+        path_buf,
+        NULL,
+        WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES,
+        flags
+    );
+    if (!hRequest) { result = -(int64_t)GetLastError(); goto cleanup; }
+
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+    LPCWSTR hdr_ptr = wheaders ? wheaders : WINHTTP_NO_ADDITIONAL_HEADERS;
+    DWORD hdr_len = wheaders ? (DWORD)-1L : 0;
+    LPVOID body_ptr = (body && body_len > 0) ? (LPVOID)body : WINHTTP_NO_REQUEST_DATA;
+    DWORD body_sz = (DWORD)body_len;
+
+    if (!WinHttpSendRequest(hRequest, hdr_ptr, hdr_len, body_ptr, body_sz, body_sz, 0)) {
+        result = -(int64_t)GetLastError();
+        goto cleanup;
+    }
+    if (!WinHttpReceiveResponse(hRequest, NULL)) {
+        result = -(int64_t)GetLastError();
+        goto cleanup;
+    }
+
+    DWORD status = 0;
+    DWORD status_size = sizeof(status);
+    if (!WinHttpQueryHeaders(
+        hRequest,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX,
+        &status,
+        &status_size,
+        WINHTTP_NO_HEADER_INDEX
+    )) {
+        result = -(int64_t)GetLastError();
+        goto cleanup;
+    }
+    *out_status = (uint32_t)status;
+
+    size_t total = 0;
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hRequest, &avail)) {
+            result = -(int64_t)GetLastError();
+            goto cleanup;
+        }
+        if (avail == 0) break;
+        size_t space = (total < out_cap) ? (out_cap - total) : 0;
+        if (space == 0) break;
+        DWORD to_read = (avail < (DWORD)space) ? avail : (DWORD)space;
+        DWORD read_now = 0;
+        if (!WinHttpReadData(hRequest, out_buf + total, to_read, &read_now)) {
+            result = -(int64_t)GetLastError();
+            goto cleanup;
+        }
+        if (read_now == 0) break;
+        total += (size_t)read_now;
+    }
+    result = (int64_t)total;
+
+cleanup:
+    if (hRequest) WinHttpCloseHandle(hRequest);
+    if (hConnect) WinHttpCloseHandle(hConnect);
+    free(wmethod);
+    free(wheaders);
+    return result;
+}
+
+int32_t bs_stdout_write_bin(const uint8_t *data, size_t len) {
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (hOut == INVALID_HANDLE_VALUE || hOut == NULL) return 0;
+    size_t written_total = 0;
+    while (written_total < len) {
+        DWORD chunk = (DWORD)((len - written_total) > 65536 ? 65536 : (len - written_total));
+        DWORD written = 0;
+        if (!WriteFile(hOut, data + written_total, chunk, &written, NULL) || written == 0) {
+            return 0;
+        }
+        written_total += (size_t)written;
+    }
+    return 1;
+}
+
+int32_t bs_stderr_write(const uint8_t *data, size_t len) {
+    HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
+    if (hErr == INVALID_HANDLE_VALUE || hErr == NULL) return 0;
+    DWORD written = 0;
+    return WriteFile(hErr, data, (DWORD)len, &written, NULL) ? 1 : 0;
+}
+
+void bs_sleep_ms(uint32_t ms) {
+    Sleep((DWORD)ms);
+}
+
+int64_t bs_pipe_spawn(const uint8_t *cmd, size_t cmd_len) {
+    wchar_t *wcmd = utf8_to_wide(cmd, cmd_len);
+    if (!wcmd) return -1;
+
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE hRead = NULL;
+    HANDLE hWrite = NULL;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 2 * 1024 * 1024)) {
+        free(wcmd);
+        return -(int64_t)GetLastError();
+    }
+    SetHandleInformation(hWrite, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = hRead;
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+
+    BOOL ok = CreateProcessW(
+        NULL,
+        wcmd,
+        NULL,
+        NULL,
+        TRUE,
+        0,
+        NULL,
+        NULL,
+        &si,
+        &pi
+    );
+    DWORD err = ok ? 0 : GetLastError();
+    free(wcmd);
+    CloseHandle(hRead);
+
+    if (!ok) {
+        CloseHandle(hWrite);
+        return -(int64_t)err;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int64_t)(uintptr_t)hWrite;
+}
+
+int32_t bs_pipe_write(int64_t handle, const uint8_t *data, size_t len) {
+    if (handle <= 0) return 0;
+    HANDLE h = (HANDLE)(uintptr_t)handle;
+    size_t written_total = 0;
+    while (written_total < len) {
+        DWORD chunk = (DWORD)((len - written_total) > 65536 ? 65536 : (len - written_total));
+        DWORD written = 0;
+        if (!WriteFile(h, data + written_total, chunk, &written, NULL) || written == 0) {
+            return 0;
+        }
+        written_total += (size_t)written;
+    }
+    return 1;
+}
+
+void bs_pipe_close(int64_t handle) {
+    if (handle > 0) {
+        CloseHandle((HANDLE)(uintptr_t)handle);
+    }
+}

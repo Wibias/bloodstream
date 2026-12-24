@@ -1,0 +1,130 @@
+namespace bs_twitch
+
+// Twitch live stream extractor:
+// 1. Parses Twitch URLs or bare channel names
+// 2. Requests PlaybackAccessToken from Twitch GQL (over WinHTTP / Schannel TLS)
+// 3. Builds the Usher HLS master playlist URL and resolves variants via bs_hls
+
+pub const TWITCH_WEB_CLIENT_ID: str = "kimne78kx3ncx6brgo4mv6wki5h1ko"
+pub const TWITCH_GQL_URL: str = "https://gql.twitch.tv/gql"
+
+@derive(Eq, Show)
+pub struct PlaybackToken {
+    pub value: str,
+    pub signature: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TwitchError {
+    InvalidChannel,
+    HttpStatus { code: u32 },
+    OsFailed { code: i64 },
+    BadResponse,
+    StreamOffline,
+    NoMatchingQuality,
+}
+
+pub fn extract_channel(input: str) -> str fails { TwitchError } {
+    let s = input.trim()
+    if s.is_empty() {
+        fail .InvalidChannel
+    }
+    let work = s.clone()
+    if work.starts_with("https://") {
+        work = work[8..work.len()].clone()
+    } else if work.starts_with("http://") {
+        work = work[7..work.len()].clone()
+    }
+    if work.starts_with("www.") {
+        work = work[4..work.len()].clone()
+    }
+    if work.starts_with("m.") {
+        work = work[2..work.len()].clone()
+    }
+    if work.starts_with("twitch.tv/") {
+        work = work[10..work.len()].clone()
+    }
+    // Trim query string, fragment, or trailing path
+    let q = work.find("?") catch { NotFound { .. } => work.len() }
+    work = work[0..q].clone()
+    let sl = work.find("/") catch { NotFound { .. } => work.len() }
+    work = work[0..sl].clone()
+    let ch = std.text.ascii_lower_str(work.trim())
+    if ch.is_empty() {
+        fail .InvalidChannel
+    }
+    ch
+}
+
+pub fn build_token_gql_body(channel: str) -> str {
+    let part1 = r#"{"operationName":"PlaybackAccessToken_Template","query":"query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) { streamPlaybackAccessToken(channelName: $login, params: {platform: \"web\", playerBackend: \"mediaplayer\", playerType: $playerType}) @include(if: $isLive) { value signature __typename } videoPlaybackAccessToken(id: $vodID, params: {platform: \"web\", playerBackend: \"mediaplayer\", playerType: $playerType}) @include(if: $isVod) { value signature __typename } }","variables":{"isLive":true,"login":""#
+    let part2 = r#"","isVod":false,"vodID":"","playerType":"site"}}"#
+    "${part1}${channel}${part2}"
+}
+
+pub fn parse_playback_token(json_text: str) -> PlaybackToken fails { TwitchError } {
+    let bytes = std.bytes.of_str(json_text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let data = root.field("data") catch { std.json.Bad { .. } => fail .BadResponse }
+    let tok = data.field("streamPlaybackAccessToken") catch {
+        std.json.Bad { .. } => fail .BadResponse
+    }
+    let val = tok.field("value") catch { std.json.Bad { .. } => fail .BadResponse }
+    let sig = tok.field("signature") catch { std.json.Bad { .. } => fail .BadResponse }
+    let v_str = val.as_str() catch { std.json.Bad { .. } => fail .BadResponse }
+    let s_str = sig.as_str() catch { std.json.Bad { .. } => fail .BadResponse }
+    if v_str.is_empty() || s_str.is_empty() {
+        fail .BadResponse
+    }
+    PlaybackToken { value: v_str, signature: s_str }
+}
+
+pub fn build_usher_url(channel: str, tok: PlaybackToken, low_latency: bool) -> str {
+    let enc_tok = bs_hls.url_encode(tok.value)
+    let enc_sig = bs_hls.url_encode(tok.signature)
+    let fb = if low_latency { "true" } else { "false" }
+    "https://usher.ttvnw.net/api/channel/hls/${channel}.m3u8?allow_source=true&allow_audio_only=true&fast_bread=${fb}&player_backend=mediaplayer&playlist_include_framerate=true&reassignments_supported=true&sig=${enc_sig}&token=${enc_tok}&p=424242"
+}
+
+pub fn fetch_playback_token(
+    channel: str,
+    oauth_token: str,
+) -> PlaybackToken needs { bs_win.HttpClient } fails { TwitchError } {
+    let body = build_token_gql_body(channel)
+    let headers = if oauth_token.is_empty() {
+        "Client-ID: ${TWITCH_WEB_CLIENT_ID}\r\nContent-Type: application/json\r\n"
+    } else {
+        "Client-ID: ${TWITCH_WEB_CLIENT_ID}\r\nAuthorization: OAuth ${oauth_token}\r\nContent-Type: application/json\r\n"
+    }
+    let resp = bs_win.HttpClient.post_text(TWITCH_GQL_URL, headers, body) catch {
+        bs_win.OsError.Win32 { code } => fail .OsFailed { code }
+        bs_win.OsError.InvalidUtf8 => fail .BadResponse
+    }
+    if resp.status != 200u32 {
+        fail .HttpStatus { code: resp.status }
+    }
+    parse_playback_token(resp.body)?
+}
+
+pub fn fetch_variants(
+    channel: str,
+    oauth_token: str,
+    low_latency: bool,
+) -> Vec<bs_hls.StreamVariant> needs { bs_win.HttpClient } fails { TwitchError } {
+    let tok = fetch_playback_token(channel, oauth_token)?
+    let url = build_usher_url(channel, tok, low_latency)
+    let resp = bs_win.HttpClient.get_text(url, "") catch {
+        bs_win.OsError.Win32 { code } => fail .OsFailed { code }
+        bs_win.OsError.InvalidUtf8 => fail .BadResponse
+    }
+    if resp.status == 404u32 {
+        fail .StreamOffline
+    }
+    if resp.status != 200u32 {
+        fail .HttpStatus { code: resp.status }
+    }
+    bs_hls.parse_master_playlist(resp.body) catch {
+        bs_hls.HlsError.NotM3u8 => fail .BadResponse
+        bs_hls.HlsError.EmptyPlaylist => fail .StreamOffline
+    }
+}

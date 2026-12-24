@@ -1,0 +1,4 @@
+Package {
+    name: "bs_hls"
+    version: "0.1.0"
+}

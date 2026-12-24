@@ -1,0 +1,20 @@
+namespace bs_kick
+
+test "is_kick_url and extract_channel parse Kick URLs" {
+    assert is_kick_url("https://kick.com/xqc")
+    assert is_kick_url("https://www.kick.com/AdinRoss?ref=1")
+    assert !is_kick_url("https://twitch.tv/xqc")
+
+    assert extract_channel("https://kick.com/xQc")? == "xqc"
+    assert extract_channel("https://www.kick.com/trainwreckstv/")? == "trainwreckstv"
+}
+
+test "parse_playback_url handles live and offline Kick API JSON" {
+    let live_json = r#"{"id":1,"slug":"xqc","playback_url":"https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/test.m3u8","livestream":{"id":99,"is_live":true}}"#
+    let url = parse_playback_url(live_json)?
+    assert url.ends_with("/test.m3u8")
+
+    let offline_json = r#"{"id":1,"slug":"xqc","playback_url":"https://example.com/a.m3u8","livestream":null}"#
+    let res = try parse_playback_url(offline_json)
+    assert res == .Err(.StreamOffline)
+}

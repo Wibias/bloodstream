@@ -1,0 +1,8 @@
+Package {
+    name: "bs_generic"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "bs_hls" }
+        Dep { name: "bs_win", allow_ffi: true }
+    ]
+}

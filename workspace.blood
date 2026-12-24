@@ -1,0 +1,11 @@
+Workspace {
+    members: [
+        "bs_win",
+        "bs_hls",
+        "bs_generic",
+        "bs_twitch",
+        "bs_kick",
+        "bs_youtube",
+        "bs_cli",
+    ]
+}

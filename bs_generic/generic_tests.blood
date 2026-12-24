@@ -1,0 +1,25 @@
+namespace bs_generic
+
+test "is_hls_url and normalize_hls_url recognize m3u8 and hls prefixes" {
+    assert is_hls_url("https://cdn.example.com/live/master.m3u8?token=abc")
+    assert is_hls_url("hls://cdn.example.com/stream.m3u8")
+    assert is_hls_url("hlsvariant://https://cdn.example.com/master.m3u8")
+    assert !is_hls_url("https://twitch.tv/forsen")
+
+    assert normalize_hls_url("hls://cdn.example.com/a.m3u8")? == "https://cdn.example.com/a.m3u8"
+    assert normalize_hls_url("hlsvariant://http://cdn.example.com/a.m3u8")? == "http://cdn.example.com/a.m3u8"
+}
+
+test "parse_generic_m3u8 resolves relative master variants and direct media playlists" {
+    let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080\n1080p/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720\n/alt/720p.m3u8\n"
+    let vars = parse_generic_m3u8("https://cdn.example.com/live/master.m3u8?sig=1", master)?
+    assert vars.len() == 2
+    assert vars[0].uri == "https://cdn.example.com/live/1080p/index.m3u8"
+    assert vars[1].uri == "https://cdn.example.com/alt/720p.m3u8"
+
+    let media = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n"
+    let single = parse_generic_m3u8("https://cdn.example.com/live/chunk.m3u8", media)?
+    assert single.len() == 1
+    assert single[0].name == "live"
+    assert single[0].uri == "https://cdn.example.com/live/chunk.m3u8"
+}

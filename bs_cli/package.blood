@@ -1,0 +1,13 @@
+Package {
+    name: "bs_cli"
+    version: "0.1.0"
+    entry: "bs_cli.main"
+    deps: [
+        Dep { name: "bs_hls" }
+        Dep { name: "bs_generic" }
+        Dep { name: "bs_twitch" }
+        Dep { name: "bs_kick" }
+        Dep { name: "bs_youtube" }
+        Dep { name: "bs_win", allow_ffi: true }
+    ]
+}

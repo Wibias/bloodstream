@@ -1,0 +1,119 @@
+namespace bs_kick
+
+// Kick.com live stream extractor:
+// Parses kick.com/<channel> URLs, queries Kick's channel API for `playback_url`,
+// and resolves HLS master playlist variants via bs_hls.
+
+@derive(Copy, Eq, Show)
+pub enum KickError {
+    InvalidChannel,
+    HttpStatus { code: u32 },
+    BlockedByCloudflare,
+    OsFailed { code: i64 },
+    BadResponse,
+    StreamOffline,
+}
+
+pub fn is_kick_url(input: str) -> bool {
+    let s = std.text.ascii_lower_str(input.trim())
+    s.contains("kick.com/")
+}
+
+pub fn extract_channel(input: str) -> str fails { KickError } {
+    let s = input.trim()
+    if s.is_empty() {
+        fail .InvalidChannel
+    }
+    let work = s.clone()
+    if work.starts_with("https://") {
+        work = work[8..work.len()].clone()
+    } else if work.starts_with("http://") {
+        work = work[7..work.len()].clone()
+    }
+    if work.starts_with("www.") {
+        work = work[4..work.len()].clone()
+    }
+    if work.starts_with("kick.com/") {
+        work = work[9..work.len()].clone()
+    }
+    let q = work.find("?") catch { NotFound { .. } => work.len() }
+    work = work[0..q].clone()
+    let sl = work.find("/") catch { NotFound { .. } => work.len() }
+    work = work[0..sl].clone()
+    let ch = std.text.ascii_lower_str(work.trim())
+    if ch.is_empty() {
+        fail .InvalidChannel
+    }
+    ch
+}
+
+pub fn parse_playback_url(json_text: str) -> str fails { KickError } {
+    let bytes = std.bytes.of_str(json_text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let _ = root.kind() catch { std.json.Bad { .. } => fail .BadResponse }
+
+    // Check livestream object (null when offline)
+    let ls_opt = root.opt_field("livestream") catch {
+        std.json.Bad { .. } => fail .BadResponse
+    }
+    let .Some(ls) = ls_opt else { fail .StreamOffline }
+    let ls_kind = ls.kind() catch { std.json.Bad { .. } => fail .BadResponse }
+    if ls_kind == .Null {
+        fail .StreamOffline
+    }
+
+    let pb_opt = root.opt_field("playback_url") catch {
+        std.json.Bad { .. } => fail .BadResponse
+    }
+    let .Some(pb) = pb_opt else { fail .StreamOffline }
+    let url = pb.as_str() catch { std.json.Bad { .. } => fail .StreamOffline }
+    if url.is_empty() {
+        fail .StreamOffline
+    }
+    url
+}
+
+pub fn fetch_variants(input: str) -> Vec<bs_hls.StreamVariant> needs { bs_win.HttpClient } fails { KickError } {
+    let ch = extract_channel(input)?
+    let api_url = "https://kick.com/api/v2/channels/${ch}"
+    let headers = "Accept: application/json\r\nReferer: https://kick.com/\r\n"
+    let resp = bs_win.HttpClient.get_text(api_url, headers) catch {
+        bs_win.OsError.Win32 { code } => fail .OsFailed { code }
+        bs_win.OsError.InvalidUtf8 => fail .BadResponse
+    }
+    if resp.status == 403u32 {
+        fail .BlockedByCloudflare
+    }
+    if resp.status == 404u32 {
+        fail .StreamOffline
+    }
+    if resp.status != 200u32 {
+        fail .HttpStatus { code: resp.status }
+    }
+    let pb_url = parse_playback_url(resp.body)?
+    let m3u8_resp = bs_win.HttpClient.get_text(pb_url, "") catch {
+        bs_win.OsError.Win32 { code } => fail .OsFailed { code }
+        bs_win.OsError.InvalidUtf8 => fail .BadResponse
+    }
+    if m3u8_resp.status != 200u32 {
+        fail .HttpStatus { code: m3u8_resp.status }
+    }
+    let raw = bs_hls.parse_master_playlist(m3u8_resp.body) catch {
+        bs_hls.HlsError.NotM3u8 => fail .BadResponse
+        bs_hls.HlsError.EmptyPlaylist => fail .StreamOffline
+    }
+    let resolved: Vec<bs_hls.StreamVariant> = []
+    for i in 0..raw.len() {
+        let v = raw[i]
+        resolved.push(bs_hls.StreamVariant {
+            name: v.name.clone(),
+            bandwidth: v.bandwidth,
+            width: v.width,
+            height: v.height,
+            fps_millis: v.fps_millis,
+            is_audio_only: v.is_audio_only,
+            uri: bs_hls.resolve_url(pb_url, v.uri),
+        })
+    }
+    resolved
+}

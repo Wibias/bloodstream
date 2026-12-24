@@ -1,0 +1,14 @@
+Package {
+    name: "bs_win"
+    version: "0.1.0"
+    ffi: .Some {
+        value: Ffi {
+            symbols: ["bs_*"]
+            windows: Link {
+                c_sources: ["c/win_http.c"]
+                c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+                libs: ["winhttp", "kernel32"]
+            }
+        }
+    }
+}

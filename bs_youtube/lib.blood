@@ -1,0 +1,120 @@
+namespace bs_youtube
+
+// YouTube Live HLS extractor:
+// Supports youtube.com/watch?v=..., youtu.be/..., youtube.com/live/...,
+// youtube.com/@handle/live, and youtube.com/channel/<id>/live.
+// Extracts `hlsManifestUrl` from the embedded player response and parses variants via bs_hls.
+
+@derive(Copy, Eq, Show)
+pub enum YoutubeError {
+    InvalidUrl,
+    HttpStatus { code: u32 },
+    OsFailed { code: i64 },
+    NotLiveOrNoHls,
+    BadPlaylist,
+}
+
+pub fn is_youtube_url(input: str) -> bool {
+    let s = std.text.ascii_lower_str(input.trim())
+    s.contains("youtube.com/") || s.contains("youtu.be/")
+}
+
+pub fn normalize_watch_url(input: str) -> str fails { YoutubeError } {
+    let s = input.trim()
+    if s.is_empty() {
+        fail .InvalidUrl
+    }
+    let work = if s.starts_with("https://") || s.starts_with("http://") {
+        s.clone()
+    } else {
+        "https://${s}"
+    }
+    let low = std.text.ascii_lower_str(work)
+    if low.contains("youtu.be/") {
+        let idx = low.find("youtu.be/") catch { NotFound { .. } => fail .InvalidUrl }
+        let rest = work[(idx + 9)..work.len()]
+        let q = rest.find("?") catch { NotFound { .. } => rest.len() }
+        let id = rest[0..q]
+        if id.is_empty() {
+            fail .InvalidUrl
+        }
+        return "https://www.youtube.com/watch?v=${id}"
+    }
+    if low.contains("youtube.com/live/") {
+        let idx = low.find("youtube.com/live/") catch { NotFound { .. } => fail .InvalidUrl }
+        let rest = work[(idx + 17)..work.len()]
+        let q = rest.find("?") catch { NotFound { .. } => rest.len() }
+        let id = rest[0..q]
+        if id.is_empty() {
+            fail .InvalidUrl
+        }
+        return "https://www.youtube.com/watch?v=${id}"
+    }
+    if low.contains("youtube.com/") {
+        return work
+    }
+    fail .InvalidUrl
+}
+
+priv fn unescape_json_url(raw: str) -> str {
+    let s1 = raw.replace("\\/", "/")
+    s1.replace("\\u0026", "&")
+}
+
+pub fn extract_hls_manifest_url(html: str) -> str fails { YoutubeError } {
+    let needle = "\"hlsManifestUrl\":\""
+    let idx = html.find(needle) catch {
+        NotFound { .. } => fail .NotLiveOrNoHls
+    }
+    let start = idx + needle.len()
+    let end = html.find_from("\"", start) catch {
+        NotFound { .. } => fail .NotLiveOrNoHls
+    }
+    if end <= start {
+        fail .NotLiveOrNoHls
+    }
+    let raw = html[start..end].clone()
+    let url = unescape_json_url(raw)
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        fail .NotLiveOrNoHls
+    }
+    url
+}
+
+pub fn fetch_variants(input: str) -> Vec<bs_hls.StreamVariant> needs { bs_win.HttpClient } fails { YoutubeError } {
+    let watch_url = normalize_watch_url(input)?
+    let headers = "Accept-Language: en-US,en;q=0.9\r\nCookie: CONSENT=YES+cb.20210328-17-p0.en+FX+667\r\n"
+    let resp = bs_win.HttpClient.get_text(watch_url, headers) catch {
+        bs_win.OsError.Win32 { code } => fail .OsFailed { code }
+        bs_win.OsError.InvalidUtf8 => fail .NotLiveOrNoHls
+    }
+    if resp.status != 200u32 {
+        fail .HttpStatus { code: resp.status }
+    }
+    let hls_url = extract_hls_manifest_url(resp.body)?
+    let m3u8_resp = bs_win.HttpClient.get_text(hls_url, "") catch {
+        bs_win.OsError.Win32 { code } => fail .OsFailed { code }
+        bs_win.OsError.InvalidUtf8 => fail .BadPlaylist
+    }
+    if m3u8_resp.status != 200u32 {
+        fail .HttpStatus { code: m3u8_resp.status }
+    }
+    let raw = bs_hls.parse_master_playlist(m3u8_resp.body) catch {
+        bs_hls.HlsError.NotM3u8 => fail .BadPlaylist
+        bs_hls.HlsError.EmptyPlaylist => fail .NotLiveOrNoHls
+    }
+    let resolved: Vec<bs_hls.StreamVariant> = []
+    for i in 0..raw.len() {
+        let v = raw[i]
+        resolved.push(bs_hls.StreamVariant {
+            name: v.name.clone(),
+            bandwidth: v.bandwidth,
+            width: v.width,
+            height: v.height,
+            fps_millis: v.fps_millis,
+            is_audio_only: v.is_audio_only,
+            uri: bs_hls.resolve_url(hls_url, v.uri),
+        })
+    }
+    resolved
+}

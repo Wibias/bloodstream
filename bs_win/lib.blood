@@ -1,0 +1,156 @@
+namespace bs_win
+
+// Native Windows HTTP (WinHTTP / Schannel TLS) and Player Pipe OS layer for Bloodstream.
+
+@derive(Copy, Eq, Show)
+pub enum OsError {
+    Win32 { code: i64 },
+    InvalidUtf8,
+}
+
+@derive(Eq, Show)
+pub struct TextResponse {
+    pub status: u32,
+    pub body: str,
+}
+
+pub extern service WinNative {
+    fn http_request(
+        method: [u8],
+        url: [u8],
+        headers: [u8],
+        body: [u8],
+        mut out_status: u32,
+        mut out_buf: [u8],
+    ) -> i64 = "bs_http_request"
+    fn stdout_write_bin(data: [u8]) -> i32 = "bs_stdout_write_bin"
+    fn stderr_write(data: [u8]) -> i32 = "bs_stderr_write"
+    fn sleep_ms(ms: u32) = "bs_sleep_ms"
+    fn pipe_spawn(cmd: [u8]) -> i64 = "bs_pipe_spawn"
+    fn pipe_write(handle: i64, data: [u8]) -> i32 = "bs_pipe_write"
+    fn pipe_close(handle: i64) = "bs_pipe_close"
+}
+
+pub service HttpClient {
+    fn get_text(url: str, headers: str) -> TextResponse fails { OsError }
+    fn post_text(url: str, headers: str, body: str) -> TextResponse fails { OsError }
+    fn get_bytes_into(url: str, mut buf: Vec<u8>) -> (u32, u64) fails { OsError }
+}
+
+pub service StreamIo {
+    fn write_stdout_bin(data: [u8]) -> bool
+    fn log_err(msg: str)
+    fn sleep_ms(ms: u32)
+    fn spawn_player(cmdline: str) -> i64 fails { OsError }
+    fn write_player(handle: i64, data: [u8]) -> bool
+    fn close_player(handle: i64)
+}
+
+pub layer WinHttpClient: HttpClient needs { WinNative } {
+    fn get_text(url: str, headers: str) -> TextResponse fails { OsError } {
+        let m = std.bytes.of_str("GET")
+        let u = std.bytes.of_str(url)
+        let h = std.bytes.of_str(headers)
+        let b: Vec<u8> = []
+        let status: u32 = 0u32
+        let buf: Vec<u8> = []
+        for _ in 0..2097152u64 {
+            buf.push(0u8)
+        }
+        let n = WinNative.http_request(
+            m.view_of(),
+            u.view_of(),
+            h.view_of(),
+            b.view_of(),
+            mut status,
+            mut buf.items.slice_mut(0, 2097152),
+        )
+        if n < 0i64 {
+            fail .Win32 { code: -n }
+        }
+        let text = std.text.from_utf8_slice(buf.slice(0, n.to_u64()).view_of()) catch {
+            std.Malformed { .. } => fail .InvalidUtf8
+        }
+        TextResponse { status, body: text }
+    }
+
+    fn post_text(url: str, headers: str, body: str) -> TextResponse fails { OsError } {
+        let m = std.bytes.of_str("POST")
+        let u = std.bytes.of_str(url)
+        let h = std.bytes.of_str(headers)
+        let b = std.bytes.of_str(body)
+        let status: u32 = 0u32
+        let buf: Vec<u8> = []
+        for _ in 0..2097152u64 {
+            buf.push(0u8)
+        }
+        let n = WinNative.http_request(
+            m.view_of(),
+            u.view_of(),
+            h.view_of(),
+            b.view_of(),
+            mut status,
+            mut buf.items.slice_mut(0, 2097152),
+        )
+        if n < 0i64 {
+            fail .Win32 { code: -n }
+        }
+        let text = std.text.from_utf8_slice(buf.slice(0, n.to_u64()).view_of()) catch {
+            std.Malformed { .. } => fail .InvalidUtf8
+        }
+        TextResponse { status, body: text }
+    }
+
+    fn get_bytes_into(url: str, mut buf: Vec<u8>) -> (u32, u64) fails { OsError } {
+        let m = std.bytes.of_str("GET")
+        let u = std.bytes.of_str(url)
+        let h: Vec<u8> = []
+        let b: Vec<u8> = []
+        let status: u32 = 0u32
+        let cap = buf.len()
+        let n = WinNative.http_request(
+            m.view_of(),
+            u.view_of(),
+            h.view_of(),
+            b.view_of(),
+            mut status,
+            mut buf.items.slice_mut(0, cap),
+        )
+        if n < 0i64 {
+            fail .Win32 { code: -n }
+        }
+        (status, n.to_u64())
+    }
+}
+
+pub layer WinStreamIo: StreamIo needs { WinNative } {
+    fn write_stdout_bin(data: [u8]) -> bool {
+        WinNative.stdout_write_bin(data) != 0i32
+    }
+
+    fn log_err(msg: str) {
+        let line = "$msg\n"
+        let _ = WinNative.stderr_write(std.bytes.of_str(line).view_of())
+    }
+
+    fn sleep_ms(ms: u32) {
+        WinNative.sleep_ms(ms)
+    }
+
+    fn spawn_player(cmdline: str) -> i64 fails { OsError } {
+        let c = std.bytes.of_str(cmdline)
+        let h = WinNative.pipe_spawn(c.view_of())
+        if h <= 0i64 {
+            fail .Win32 { code: -h }
+        }
+        h
+    }
+
+    fn write_player(handle: i64, data: [u8]) -> bool {
+        WinNative.pipe_write(handle, data) != 0i32
+    }
+
+    fn close_player(handle: i64) {
+        WinNative.pipe_close(handle)
+    }
+}
