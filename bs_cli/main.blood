@@ -543,7 +543,24 @@ pub fn build_player_cmdline(player: str, player_args: str) -> str {
     }
 }
 
+pub fn is_safe_http_url(url: str) -> bool {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return false
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        // Reject ASCII control chars, whitespace (<= 0x20), DEL (0x7f), '"' (0x22), and '\' (0x5c)
+        if b <= 32u8 || b == 34u8 || b == 92u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
 pub fn build_passthrough_cmdline(player: str, player_args: str, url: str) -> str {
+    if !is_safe_http_url(url) {
+        return ""
+    }
     let p = if player.contains(" ") && !player.starts_with("\"") {
         "\"${player}\""
     } else {
@@ -551,16 +568,29 @@ pub fn build_passthrough_cmdline(player: str, player_args: str, url: str) -> str
     }
     let pa = player_args.trim()
     if pa.is_empty() {
-        "${p} \"${url}\""
+        "${p} -- \"${url}\""
     } else {
-        "${p} ${pa} \"${url}\""
+        "${p} ${pa} -- \"${url}\""
     }
+}
+
+priv fn has_crlf(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
 }
 
 pub fn format_extra_http_headers(headers: [str], cookies: [str]) -> str {
     let out = ""
     for i in 0..headers.len() {
         let h = headers[i].trim()
+        if has_crlf(h) {
+            continue
+        }
         let eq = h.find("=") catch { NotFound { .. } => h.len() }
         if eq < h.len() {
             out.push(h[0..eq].trim())
@@ -573,14 +603,22 @@ pub fn format_extra_http_headers(headers: [str], cookies: [str]) -> str {
         }
     }
     if !cookies.is_empty() {
-        out.push("Cookie: ")
+        let cookie_val = ""
         for i in 0..cookies.len() {
-            if i > 0 {
-                out.push("; ")
+            let c = cookies[i].trim()
+            if c.is_empty() || has_crlf(c) {
+                continue
             }
-            out.push(cookies[i].trim())
+            if !cookie_val.is_empty() {
+                cookie_val.push("; ")
+            }
+            cookie_val.push(c)
         }
-        out.push("\r\n")
+        if !cookie_val.is_empty() {
+            out.push("Cookie: ")
+            out.push(cookie_val)
+            out.push("\r\n")
+        }
     }
     out
 }
@@ -1284,6 +1322,10 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
 
     if opts.mode == .Passthrough {
         let cmdline = build_passthrough_cmdline(opts.player, opts.player_args, chosen.uri)
+        if cmdline.is_empty() {
+            bs_win.StreamIo.log_err("[bloodstream:${plugin_label(kind)}] Refused unsafe passthrough URL.")
+            return 1u8
+        }
         log_info(opts.quiet, "[bloodstream:${plugin_label(kind)}] Passthrough: ${cmdline}")
         let rc = bs_win.StreamIo.run_player_direct(cmdline)
         return if rc == 0i32 { 0u8 } else { 1u8 }
