@@ -94,3 +94,14 @@ test "parse_args handles inline --flag=value syntax and --hls-live-edge" {
     assert opts.url_or_channel == "https://cdn.example.com/live/master.m3u8"
     assert opts.quality == "1080p,720p,worst"
 }
+
+test "parse_args handles -o/--output, -f/--force, and -Q/--quiet recording flags" {
+    let args: Vec<str> = ["-o", "clip.ts", "-f", "-Q", "https://twitch.tv/bobross", "best"]
+    let opts = parse_args(args.view_of())
+    assert opts.mode == .File
+    assert opts.output_path == "clip.ts"
+    assert opts.force_overwrite
+    assert opts.quiet
+    assert opts.url_or_channel == "https://twitch.tv/bobross"
+    assert opts.quality == "best"
+}

@@ -376,7 +376,7 @@ void bs_http_server_close(int64_t handle) {
     }
 }
 
-// sink_kind: 0 = stdout_bin, 1 = player stdin pipe, 2 = loopback HTTP socket.
+// sink_kind: 0 = stdout_bin, 1 = player stdin pipe, 2 = loopback HTTP socket, 3 = output file handle.
 // Returns: >0 bytes streamed, 0 on non-200 HTTP, -1 on sink disconnected, -2 on network error.
 
 int64_t bs_http_stream_url(
@@ -457,7 +457,7 @@ int64_t bs_http_stream_url(
         int32_t ok = 0;
         if (sink_kind == 0) {
             ok = bs_stdout_write_bin(chunk, (size_t)read_now);
-        } else if (sink_kind == 1) {
+        } else if (sink_kind == 1 || sink_kind == 3) {
             ok = bs_pipe_write(sink_handle, chunk, (size_t)read_now);
         } else {
             ok = bs_http_server_send(sink_handle, chunk, (size_t)read_now);
@@ -535,7 +535,7 @@ int64_t bs_prefetch_flush(uint32_t sink_kind, int64_t sink_handle) {
     int32_t ok = 0;
     if (sink_kind == 0) {
         ok = bs_stdout_write_bin(g_prefetch.buf, (size_t)g_prefetch.bytes);
-    } else if (sink_kind == 1) {
+    } else if (sink_kind == 1 || sink_kind == 3) {
         ok = bs_pipe_write(sink_handle, g_prefetch.buf, (size_t)g_prefetch.bytes);
     } else {
         ok = bs_http_server_send(sink_handle, g_prefetch.buf, (size_t)g_prefetch.bytes);
@@ -588,4 +588,25 @@ cleanup:
     if (hKey) BCryptDestroyKey(hKey);
     if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
     return result;
+}
+
+int64_t bs_file_open_write(const uint8_t *path, size_t path_len, int32_t overwrite) {
+    wchar_t *wpath = utf8_to_wide(path, path_len);
+    if (!wpath) return -(int64_t)ERROR_INVALID_PARAMETER;
+    DWORD disp = (overwrite != 0) ? CREATE_ALWAYS : CREATE_NEW;
+    HANDLE h = CreateFileW(
+        wpath,
+        GENERIC_WRITE,
+        FILE_SHARE_READ,
+        NULL,
+        disp,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    DWORD err = (h == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        return -(int64_t)err;
+    }
+    return (int64_t)(uintptr_t)h;
 }

@@ -42,6 +42,7 @@ pub extern service WinNative {
         ciphertext: [u8],
         mut out_buf: [u8],
     ) -> i64 = "bs_aes128_cbc_decrypt"
+    fn file_open_write(path: [u8], overwrite: i32) -> i64 = "bs_file_open_write"
 }
 
 pub service HttpClient {
@@ -65,6 +66,7 @@ pub service StreamIo {
     fn prefetch_start(url: str) -> bool
     fn prefetch_flush(sink_kind: u32, sink_handle: i64) -> i64
     fn aes128_cbc_decrypt(key: [u8], iv: [u8], ciphertext: [u8], mut out_buf: Vec<u8>) -> i64
+    fn open_output_file(path: str, overwrite: bool) -> i64 fails { OsError }
 }
 
 pub layer WinHttpClient: HttpClient needs { WinNative } {
@@ -217,5 +219,15 @@ pub layer WinStreamIo: StreamIo needs { WinNative } {
     fn aes128_cbc_decrypt(key: [u8], iv: [u8], ciphertext: [u8], mut out_buf: Vec<u8>) -> i64 {
         let cap = out_buf.len()
         WinNative.aes128_cbc_decrypt(key, iv, ciphertext, mut out_buf.items.slice_mut(0, cap))
+    }
+
+    fn open_output_file(path: str, overwrite: bool) -> i64 fails { OsError } {
+        let p = std.bytes.of_str(path)
+        let ov = if overwrite { 1i32 } else { 0i32 }
+        let h = WinNative.file_open_write(p.view_of(), ov)
+        if h <= 0i64 {
+            fail .Win32 { code: -h }
+        }
+        h
     }
 }
