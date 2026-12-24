@@ -8,6 +8,19 @@ test "extract_channel and parse_target handle live channels and VOD URLs" {
 
     assert parse_target("https://www.twitch.tv/videos/2345678901?t=01h02m")? == .Vod { id: "2345678901" }
     assert parse_target("twitch.tv/videos/987654321/")? == .Vod { id: "987654321" }
+    assert parse_target("https://clips.twitch.tv/AwkwardHelplessSalamanderSwiftRage?tt_content=url")? == .Clip { slug: "AwkwardHelplessSalamanderSwiftRage" }
+    assert parse_target("https://www.twitch.tv/forsen/clip/AwkwardHelplessSalamanderSwiftRage")? == .Clip { slug: "AwkwardHelplessSalamanderSwiftRage" }
+}
+
+test "parse_clip_variants extracts signed MP4 qualities from GQL JSON" {
+    let raw = r#"{"data":{"clip":{"playbackAccessToken":{"value":"{\"clip_uri\":\"x\"}","signature":"sig123"},"videoQualities":[{"quality":"1080","frameRate":60.0,"sourceURL":"https://clips-media-assets2.twitch.tv/clip-1080.mp4"},{"quality":"720","frameRate":30.0,"sourceURL":"https://clips-media-assets2.twitch.tv/clip-720.mp4"}]}}}"#
+    let vars = parse_clip_variants(raw)?
+    assert vars.len() == 2
+    assert vars[0].name == "1080p60"
+    assert vars[0].height == 1080
+    assert vars[0].uri.starts_with("https://clips-media-assets2.twitch.tv/clip-1080.mp4?sig=sig123&token=")
+    assert vars[1].name == "720p"
+    assert vars[1].height == 720
 }
 
 test "parse_playback_token and VOD token extract value and signature from GQL JSON" {

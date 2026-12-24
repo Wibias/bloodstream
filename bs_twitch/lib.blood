@@ -13,6 +13,36 @@ pub struct PlaybackToken {
 pub enum TwitchTarget {
     Live { channel: str },
     Vod { id: str },
+    Clip { slug: str },
+}
+
+@derive(std.Json)
+priv struct ClipQualityJson {
+    pub quality: str,
+    pub frameRate: f64,
+    pub sourceURL: str,
+}
+
+@derive(std.Json)
+priv struct ClipTokenJson {
+    pub value: str,
+    pub signature: str,
+}
+
+@derive(std.Json)
+priv struct ClipNodeJson {
+    pub playbackAccessToken: ClipTokenJson,
+    pub videoQualities: Vec<ClipQualityJson>,
+}
+
+@derive(std.Json)
+priv struct ClipDataJson {
+    pub clip: ClipNodeJson,
+}
+
+@derive(std.Json)
+priv struct ClipGqlResponse {
+    pub data: ClipDataJson,
 }
 
 @derive(Copy, Eq, Show)
@@ -42,11 +72,36 @@ pub fn parse_target(input: str) -> TwitchTarget fails { TwitchError } {
     if work.starts_with("m.") {
         work = work[2..work.len()].clone()
     }
-    if work.starts_with("twitch.tv/") {
+    let is_clips_host = work.starts_with("clips.twitch.tv/")
+    if is_clips_host {
+        work = work[16..work.len()].clone()
+    } else if work.starts_with("twitch.tv/") {
         work = work[10..work.len()].clone()
     }
     let q = work.find("?") catch { NotFound { .. } => work.len() }
     work = work[0..q].clone()
+    let hash = work.find("#") catch { NotFound { .. } => work.len() }
+    work = work[0..hash].clone()
+
+    if is_clips_host {
+        let sl = work.find("/") catch { NotFound { .. } => work.len() }
+        let slug = work[0..sl].trim()
+        if !is_valid_slug(slug) {
+            fail .InvalidChannel
+        }
+        return .Clip { slug: slug.clone() }
+    }
+
+    let clip_marker = work.find("/clip/") catch { NotFound { .. } => work.len() }
+    if clip_marker + 6 < work.len() {
+        let rest = work[(clip_marker + 6)..work.len()]
+        let sl = rest.find("/") catch { NotFound { .. } => rest.len() }
+        let slug = rest[0..sl].trim()
+        if !is_valid_slug(slug) {
+            fail .InvalidChannel
+        }
+        return .Clip { slug: slug.clone() }
+    }
 
     if work.starts_with("videos/") {
         let rest = work[7..work.len()]
@@ -67,10 +122,28 @@ pub fn parse_target(input: str) -> TwitchTarget fails { TwitchError } {
     .Live { channel: ch }
 }
 
+priv fn is_valid_slug(slug: str) -> bool {
+    if slug.is_empty() {
+        return false
+    }
+    for i in 0..slug.len() {
+        let b = slug.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
 pub fn extract_channel(input: str) -> str fails { TwitchError } {
     match parse_target(input)? {
         .Live { channel } => channel
-        .Vod { .. } => fail .InvalidChannel
+        .Vod { .. } | .Clip { .. } => fail .InvalidChannel
     }
 }
 
@@ -84,6 +157,62 @@ pub fn build_vod_token_gql_body(vod_id: str) -> str {
     let part1 = r#"{"operationName":"PlaybackAccessToken_Template","query":"query PlaybackAccessToken_Template($login: String!, $isLive: Boolean!, $vodID: ID!, $isVod: Boolean!, $playerType: String!) { streamPlaybackAccessToken(channelName: $login, params: {platform: \"web\", playerBackend: \"mediaplayer\", playerType: $playerType}) @include(if: $isLive) { value signature __typename } videoPlaybackAccessToken(id: $vodID, params: {platform: \"web\", playerBackend: \"mediaplayer\", playerType: $playerType}) @include(if: $isVod) { value signature __typename } }","variables":{"isLive":false,"login":"","isVod":true,"vodID":""#
     let part2 = r#"","playerType":"site"}}"#
     "${part1}${vod_id}${part2}"
+}
+
+pub fn build_clip_gql_body(slug: str) -> str {
+    let part1 = r#"{"operationName":"VideoAccessToken_Clip","query":"query VideoAccessToken_Clip($slug: ID!) { clip(slug: $slug) { playbackAccessToken(params: {platform: \"web\", playerBackend: \"mediaplayer\", playerType: \"site\"}) { signature value } videoQualities { frameRate quality sourceURL } } }","variables":{"slug":""#
+    let part2 = r#""}}"#
+    "${part1}${slug}${part2}"
+}
+
+pub fn parse_clip_variants(json_text: str) -> Vec<bs_hls.StreamVariant> fails { TwitchError } {
+    let parsed = std.json.decode<ClipGqlResponse>(json_text) catch {
+        std.json.Bad { .. } => fail .BadResponse
+    }
+    let tok = parsed.data.clip.playbackAccessToken
+    if tok.value.is_empty() || tok.signature.is_empty() {
+        fail .StreamOffline
+    }
+    let enc_sig = bs_hls.url_encode(tok.signature)
+    let enc_tok = bs_hls.url_encode(tok.value)
+    let out: Vec<bs_hls.StreamVariant> = []
+    let quals = parsed.data.clip.videoQualities
+    for i in 0..quals.len() {
+        let q = quals[i]
+        let base_url = q.sourceURL.trim()
+        if base_url.is_empty() {
+            continue
+        }
+        let sep = if base_url.contains("?") { "&" } else { "?" }
+        let signed = "${base_url}${sep}sig=${enc_sig}&token=${enc_tok}"
+        let h = std.num.parse_u64(q.quality.trim()) catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+        let fps_u = q.frameRate.to_u64()
+        let name = if h > 0u64 && fps_u >= 50u64 {
+            "${h}p${fps_u}"
+        } else if h > 0u64 {
+            "${h}p"
+        } else {
+            q.quality.trim().clone()
+        }
+        let bw = if h > 0u64 { h * 4000u64 + fps_u * 100u64 } else { 1000000u64 }
+        out.push(bs_hls.StreamVariant {
+            name: name.clone(),
+            bandwidth: bw,
+            width: if h > 0u64 { (h * 16u64) / 9u64 } else { 0u64 },
+            height: h,
+            fps_millis: fps_u * 1000u64,
+            is_audio_only: false,
+            uri: signed,
+            audio_uri: "",
+        })
+    }
+    if out.is_empty() {
+        fail .StreamOffline
+    }
+    out
 }
 
 priv fn parse_token_field(json_text: str, field_name: str) -> PlaybackToken fails { TwitchError } {
@@ -181,6 +310,17 @@ pub fn fetch_variants(
         .Vod { id } => {
             let tok = fetch_vod_playback_token(id, oauth_token)?
             build_vod_usher_url(id, tok)
+        }
+        .Clip { slug } => {
+            let body = build_clip_gql_body(slug)
+            let resp = bs_win.HttpClient.post_text(TWITCH_GQL_URL, gql_headers(oauth_token), body) catch {
+                bs_win.OsError.Win32 { code } => fail .OsFailed { code }
+                bs_win.OsError.InvalidUtf8 => fail .BadResponse
+            }
+            if resp.status != 200u32 {
+                fail .HttpStatus { code: resp.status }
+            }
+            return parse_clip_variants(resp.body)?
         }
     }
     let resp = bs_win.HttpClient.get_text(url, "") catch {

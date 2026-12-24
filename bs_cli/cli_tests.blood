@@ -209,3 +209,11 @@ test "detect_plugin routes DASH .mpd and build_ffmpeg_mux_cmdline formats separa
         output_file: "C:\\bad\\",
     }) == ""
 }
+
+test "detect_plugin and normalize_http_stream_url support httpstream and direct progressive media" {
+    assert detect_plugin("httpstream://cdn.example.com/live/stream.ts", .Auto) == .HttpStream
+    assert detect_plugin("https://cdn.example.com/clip.mp4?sig=abc", .Auto) == .HttpStream
+    assert detect_plugin("https://clips.twitch.tv/AwkwardHelplessSalamanderSwiftRage", .Auto) == .Twitch
+    assert normalize_http_stream_url("httpstream://cdn.example.com/a.mp4") == "https://cdn.example.com/a.mp4"
+    assert normalize_http_stream_url("httpstream://http://127.0.0.1:8080/live.ts") == "http://127.0.0.1:8080/live.ts"
+}

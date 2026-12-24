@@ -19,6 +19,7 @@ pub enum PluginKind {
     YouTube,
     GenericHls,
     Dash,
+    HttpStream,
 }
 
 @derive(std.Json, Eq, Show)
@@ -150,6 +151,42 @@ pub fn parse_duration_secs(raw: str) -> u64 {
     total
 }
 
+pub fn is_http_stream_url(input: str) -> bool {
+    let low = std.text.ascii_lower_str(input.trim())
+    if low.starts_with("httpstream://") {
+        return true
+    }
+    if !low.starts_with("https://") && !low.starts_with("http://") {
+        return false
+    }
+    let q = low.find("?") catch { NotFound { .. } => low.len() }
+    let path = low[0..q]
+    let h = path.find("#") catch { NotFound { .. } => path.len() }
+    let clean = path[0..h]
+    clean.ends_with(".mp4")
+        || clean.ends_with(".ts")
+        || clean.ends_with(".flv")
+        || clean.ends_with(".mkv")
+        || clean.ends_with(".webm")
+        || clean.ends_with(".m4v")
+        || clean.ends_with(".mp3")
+        || clean.ends_with(".aac")
+}
+
+pub fn normalize_http_stream_url(input: str) -> str {
+    let s = input.trim()
+    let low = std.text.ascii_lower_str(s)
+    if low.starts_with("httpstream://") {
+        let rest = s[13..s.len()].clone()
+        let rest_low = std.text.ascii_lower_str(rest)
+        if rest_low.starts_with("http://") || rest_low.starts_with("https://") {
+            return rest
+        }
+        return "https://${rest}"
+    }
+    s.clone()
+}
+
 pub fn detect_plugin(input: str, override_kind: PluginKind) -> PluginKind {
     if override_kind != .Auto {
         return override_kind
@@ -159,6 +196,9 @@ pub fn detect_plugin(input: str, override_kind: PluginKind) -> PluginKind {
     }
     if bs_generic.is_hls_url(input) {
         return .GenericHls
+    }
+    if is_http_stream_url(input) {
+        return .HttpStream
     }
     if bs_kick.is_kick_url(input) {
         return .Kick
@@ -176,6 +216,7 @@ priv fn parse_plugin_name(name: str) -> PluginKind {
     if low == "youtube" || low == "yt" { return .YouTube }
     if low == "hls" || low == "m3u8" || low == "generic" { return .GenericHls }
     if low == "dash" || low == "mpd" { return .Dash }
+    if low == "http" || low == "httpstream" { return .HttpStream }
     .Auto
 }
 
@@ -186,6 +227,7 @@ priv fn plugin_label(kind: PluginKind) -> str {
         .YouTube => "youtube"
         .GenericHls => "hls"
         .Dash => "dash"
+        .HttpStream => "http"
         .Auto => "auto"
     }
 }
@@ -688,8 +730,8 @@ priv fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_line("bloodstream 0.1.0 — native Blood HLS streamer (Streamlink-compatible)")?
-    print_line("Plugins: twitch (live + VOD), kick, youtube (live), hls (.m3u8 / hls://)")?
+    print_line("bloodstream 0.2.0 — native Blood HLS streamer (Streamlink-compatible)")?
+    print_line("Plugins: twitch (live + VOD + clips), kick, youtube (live), hls (.m3u8 / hls://), dash (.mpd / dash://), http (httpstream:// / .mp4/.ts)")?
     print_line("")?
     print_line("Usage: bloodstream [OPTIONS] <url|channel> [quality]")?
     print_line("")?
@@ -817,6 +859,24 @@ priv fn resolve_variants(
                     return .None
                 }
             }
+            .Some(move v)
+        }
+        .HttpStream => {
+            let norm = normalize_http_stream_url(opts.url_or_channel)
+            if !is_safe_http_url(norm) {
+                bs_win.StreamIo.log_err("[bloodstream:http] Invalid HTTP stream URL.")
+                return .None
+            }
+            let v: Vec<bs_hls.StreamVariant> = [bs_hls.StreamVariant {
+                name: "best",
+                bandwidth: 0u64,
+                width: 0u64,
+                height: 0u64,
+                fps_millis: 0u64,
+                is_audio_only: false,
+                uri: norm,
+                audio_uri: "",
+            }]
             .Some(move v)
         }
         .Kick => {
@@ -1318,6 +1378,97 @@ priv fn stream_hls_loop(
     0u8
 }
 
+priv fn stream_progressive_url(
+    url: str,
+    opts: CliOptions,
+) -> u8 needs { std.sys.Stdio, bs_win.StreamIo } {
+    let sink_kind: u32 = 0u32
+    let sink_handle: i64 = 0i64
+    let record_handle: i64 = 0i64
+
+    if opts.mode == .Player {
+        sink_kind = 1u32
+        let cmdline = build_player_cmdline(opts.player, opts.player_args)
+        log_info(opts.quiet, "[bloodstream] Launching player: ${cmdline}")
+        let h = bs_win.StreamIo.spawn_player(cmdline) catch {
+            bs_win.OsError.Win32 { code } => {
+                bs_win.StreamIo.log_err("[bloodstream] Failed to start player (Win32 error ${code})")
+                return 1u8
+            }
+            bs_win.OsError.InvalidUtf8 => {
+                bs_win.StreamIo.log_err("[bloodstream] Invalid UTF-8 in player command")
+                return 1u8
+            }
+        }
+        sink_handle = h
+    } else if opts.mode == .ExternalHttp {
+        sink_kind = 2u32
+        let ls = bs_win.StreamIo.http_listen(opts.http_interface, opts.http_port) catch {
+            bs_win.OsError.Win32 { code } => {
+                bs_win.StreamIo.log_err("[bloodstream] Failed to bind HTTP server on ${opts.http_interface}:${opts.http_port} (Win32 ${code})")
+                return 1u8
+            }
+            bs_win.OsError.InvalidUtf8 => {
+                bs_win.StreamIo.log_err("[bloodstream] Invalid HTTP bind address")
+                return 1u8
+            }
+        }
+        let url_line = "[cli][info] Starting server, access with one of:\n[cli][info]  http://${opts.http_interface}:${opts.http_port}/\n"
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(url_line).view_of()) catch {
+            std.sys.IoError { .. } => {
+                bs_win.StreamIo.log_err("[cli][info]  http://${opts.http_interface}:${opts.http_port}/")
+            }
+        }
+        let cs = bs_win.StreamIo.http_accept_stream(ls) catch {
+            bs_win.OsError.Win32 { code } => {
+                bs_win.StreamIo.log_err("[bloodstream] Failed accepting HTTP player connection (Win32 ${code})")
+                return 1u8
+            }
+            bs_win.OsError.InvalidUtf8 => return 1u8
+        }
+        sink_handle = cs
+    } else if opts.mode == .File {
+        sink_kind = 3u32
+        let fh = bs_win.StreamIo.open_output_file(opts.output_path, opts.force_overwrite) catch {
+            bs_win.OsError.Win32 { code } => {
+                if code == 80i64 || code == 183i64 {
+                    bs_win.StreamIo.log_err("[bloodstream] Output file already exists: ${opts.output_path} (pass -f/--force to overwrite)")
+                } else {
+                    bs_win.StreamIo.log_err("[bloodstream] Failed to open output file ${opts.output_path} (Win32 ${code})")
+                }
+                return 1u8
+            }
+            bs_win.OsError.InvalidUtf8 => return 1u8
+        }
+        log_info(opts.quiet, "[bloodstream] Recording to ${opts.output_path}")
+        sink_handle = fh
+    }
+
+    if !opts.record_path.is_empty() && opts.mode != .File {
+        let rh = bs_win.StreamIo.open_output_file(opts.record_path, opts.force_overwrite) catch {
+            bs_win.OsError.Win32 { code } => {
+                bs_win.StreamIo.log_err("[bloodstream] Failed to open record file ${opts.record_path} (Win32 ${code})")
+                return 1u8
+            }
+            bs_win.OsError.InvalidUtf8 => return 1u8
+        }
+        log_info(opts.quiet, "[bloodstream] Mirroring stream to ${opts.record_path}")
+        record_handle = rh
+    }
+
+    let rc = stream_url_with_retry(url, "", sink_kind, sink_handle, record_handle, opts.segment_attempts)
+
+    if (sink_kind == 1u32 || sink_kind == 3u32) && sink_handle > 0i64 {
+        bs_win.StreamIo.close_player(sink_handle)
+    } else if sink_kind == 2u32 && sink_handle > 0i64 {
+        bs_win.StreamIo.http_close(sink_handle)
+    }
+    if record_handle > 0i64 {
+        bs_win.StreamIo.close_player(record_handle)
+    }
+    if rc > 0i64 { 0u8 } else { 1u8 }
+}
+
 priv fn load_config_defaults(mut opts: CliOptions) needs { std.sys.Fs, std.sys.Env, bs_win.StreamIo } {
     let explicit = !opts.config_path.is_empty()
     let path = if explicit {
@@ -1342,7 +1493,7 @@ priv fn load_config_defaults(mut opts: CliOptions) needs { std.sys.Fs, std.sys.E
 priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, bs_win.HttpClient, bs_win.StreamIo } fails { std.sys.IoError } {
     let opts = parse_args(args)
     if opts.show_version {
-        print_line("bloodstream 0.1.0")?
+        print_line("bloodstream 0.2.0")?
         return 0u8
     }
     if opts.show_help || opts.url_or_channel.is_empty() {
@@ -1484,6 +1635,9 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     }
 
     log_info(opts.quiet, "[bloodstream:${plugin_label(kind)}] Opening [${chosen.name}, ${chosen.bandwidth / 1000} kbps]")
+    if kind == .HttpStream || is_http_stream_url(chosen.uri) {
+        return stream_progressive_url(chosen.uri, opts)
+    }
     stream_hls_loop(chosen.uri, kind, opts)
 }
 
