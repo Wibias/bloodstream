@@ -163,7 +163,19 @@ test "parse_args handles HTTP proxy/headers/cookies/timeout, passthrough, contin
     let hdr = format_extra_http_headers(opts.http_headers.view_of(), opts.http_cookies.view_of())
     assert hdr == "X-Test: 123\r\nCookie: session=abc; lang=de\r\n"
     let cmd = build_passthrough_cmdline("mpv", "--hwdec=auto", "https://edge/1080.m3u8")
-    assert cmd == "mpv --hwdec=auto \"https://edge/1080.m3u8\""
+    assert cmd == "mpv --hwdec=auto -- \"https://edge/1080.m3u8\""
+
+    // Security regression: reject argument injection via quotes, backslashes, whitespace, control chars, or non-HTTP schemes
+    assert build_passthrough_cmdline("mpv", "", "https://x/a.m3u8\" --script=\\\\attacker\\share\\evil.lua \"") == ""
+    assert build_passthrough_cmdline("mpv", "", "https://x/a.m3u8 --script=evil.lua") == ""
+    assert build_passthrough_cmdline("mpv", "", "https://x/a\\b.m3u8") == ""
+    assert build_passthrough_cmdline("mpv", "", "--script=evil.lua") == ""
+    assert build_passthrough_cmdline("mpv", "", "file:///C:/evil.lua") == ""
+
+    // Security regression: reject CRLF injection in HTTP headers/cookies
+    let bad_hdrs: Vec<str> = ["X-Ok=1", "X-Bad=1\r\nX-Injected: yes"]
+    let bad_cookies: Vec<str> = ["a=1", "b=2\nX-Evil: 1"]
+    assert format_extra_http_headers(bad_hdrs.view_of(), bad_cookies.view_of()) == "X-Ok: 1\r\nCookie: a=1\r\n"
 }
 
 test "detect_plugin routes DASH .mpd and build_ffmpeg_mux_cmdline formats separate audio mux" {
@@ -175,5 +187,11 @@ test "detect_plugin routes DASH .mpd and build_ffmpeg_mux_cmdline formats separa
         audio_url: "https://a.m3u8",
         output_file: "out.ts",
     })
-    assert mux == "ffmpeg -loglevel error -i \"https://v.m3u8\" -i \"https://a.m3u8\" -c copy -y -f mpegts \"out.ts\""
+    assert mux == "ffmpeg -loglevel error -i \"https://v.m3u8\" -i \"https://a.m3u8\" -c copy -y -f mpegts -- \"out.ts\""
+    assert build_ffmpeg_mux_cmdline(MuxConfig {
+        ffmpeg: "ffmpeg",
+        video_url: "https://v.m3u8\" -i evil",
+        audio_url: "https://a.m3u8",
+        output_file: "out.ts",
+    }) == ""
 }
