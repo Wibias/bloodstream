@@ -11,8 +11,9 @@ test "is_youtube_url and normalize_watch_url handle watch, live, youtu.be, and @
     assert normalize_watch_url("https://www.youtube.com/@LofiGirl/live")? == "https://www.youtube.com/@LofiGirl/live"
 }
 
-test "extract_hls_manifest_url extracts and unescapes hlsManifestUrl from player JSON" {
-    let html = r#"<html><script>var ytInitialPlayerResponse = {"streamingData":{"hlsManifestUrl":"https:\/\/manifest.googlevideo.com\/api\/manifest\/hls_variant\/expire\/123\u0026id=abc\/file\/index.m3u8"}};</script></html>"#
+test "extract_hls_manifest_url and canonical video id parse watch HTML" {
+    let html = r#"<html><link rel="canonical" href="https://www.youtube.com/watch?v=53SxFKpbKDE"><script>var ytInitialPlayerResponse = {"streamingData":{"hlsManifestUrl":"https:\/\/manifest.googlevideo.com\/api\/manifest\/hls_variant\/expire\/123\u0026id=abc\/file\/index.m3u8"}};</script></html>"#
     let url = extract_hls_manifest_url(html)?
     assert url == "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/123&id=abc/file/index.m3u8"
+    assert extract_canonical_video_id(html) == .Some("53SxFKpbKDE")
 }

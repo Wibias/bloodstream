@@ -1,0 +1,32 @@
+namespace bs_win
+
+test "native windows CNG AES-128-CBC decrypts known PKCS7 vector accurately" {
+    provide { WinNative, WinStreamIo } {
+        let key: Vec<u8> = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+        let iv: Vec<u8> = [16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8]
+        let ct: Vec<u8> = [
+            153u8, 71u8, 207u8, 164u8, 161u8, 49u8, 72u8, 33u8,
+            102u8, 1u8, 49u8, 157u8, 13u8, 124u8, 247u8, 161u8,
+            5u8, 154u8, 199u8, 22u8, 218u8, 174u8, 11u8, 235u8,
+            229u8, 205u8, 238u8, 90u8, 29u8, 251u8, 204u8, 102u8,
+        ]
+        let out: Vec<u8> = []
+        for _ in 0..64u64 { out.push(0u8) }
+        let n = StreamIo.aes128_cbc_decrypt(key.view_of(), iv.view_of(), ct.view_of(), mut out)
+        assert n == 18i64
+        let plain = std.text.from_utf8_slice(out.slice(0, 18).view_of())?
+        assert plain == "Hello Bloodstream!"
+    }
+}
+
+test "native windows CNG AES-128-CBC rejects invalid key length cleanly" {
+    provide { WinNative, WinStreamIo } {
+        let bad_key: Vec<u8> = [1u8, 2u8, 3u8]
+        let iv: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let ct: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let out: Vec<u8> = []
+        for _ in 0..32u64 { out.push(0u8) }
+        let n = StreamIo.aes128_cbc_decrypt(bad_key.view_of(), iv.view_of(), ct.view_of(), mut out)
+        assert n == -1i64
+    }
+}

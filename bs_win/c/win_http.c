@@ -1,8 +1,11 @@
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
+#include <bcrypt.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -292,7 +295,7 @@ int64_t bs_http_server_listen(const uint8_t *host, size_t host_len, uint32_t por
         memcpy(ip, host, host_len);
         ip[host_len] = '\0';
     } else {
-        strcpy(ip, "127.0.0.1");
+        memcpy(ip, "127.0.0.1", 10);
     }
 
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -371,4 +374,218 @@ void bs_http_server_close(int64_t handle) {
     if (handle > 0) {
         closesocket((SOCKET)(uintptr_t)handle);
     }
+}
+
+// sink_kind: 0 = stdout_bin, 1 = player stdin pipe, 2 = loopback HTTP socket.
+// Returns: >0 bytes streamed, 0 on non-200 HTTP, -1 on sink disconnected, -2 on network error.
+
+int64_t bs_http_stream_url(
+    const uint8_t *url, size_t url_len,
+    uint32_t sink_kind,
+    int64_t sink_handle
+) {
+    wchar_t *wurl = utf8_to_wide(url, url_len);
+    if (!wurl) return -2;
+
+    URL_COMPONENTS uc;
+    memset(&uc, 0, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host_buf[256];
+    wchar_t path_buf[8192];
+    uc.lpszHostName = host_buf;
+    uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = path_buf;
+    uc.dwUrlPathLength = 8192;
+
+    if (!WinHttpCrackUrl(wurl, 0, 0, &uc)) {
+        free(wurl);
+        return -2;
+    }
+    free(wurl);
+
+    HINTERNET hSession = get_session();
+    if (!hSession) return -2;
+
+    HINTERNET hConnect = WinHttpConnect(hSession, host_buf, uc.nPort, 0);
+    if (!hConnect) return -2;
+
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hRequest = WinHttpOpenRequest(
+        hConnect, L"GET", path_buf, NULL, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, flags
+    );
+    if (!hRequest) {
+        WinHttpCloseHandle(hConnect);
+        return -2;
+    }
+
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+    int64_t result = -2;
+    if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+        goto cleanup;
+    }
+    if (!WinHttpReceiveResponse(hRequest, NULL)) {
+        goto cleanup;
+    }
+
+    DWORD status = 0;
+    DWORD status_size = sizeof(status);
+    if (!WinHttpQueryHeaders(
+        hRequest,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX,
+        &status, &status_size, WINHTTP_NO_HEADER_INDEX
+    )) {
+        goto cleanup;
+    }
+    if (status != 200) {
+        result = 0;
+        goto cleanup;
+    }
+
+    uint8_t chunk[32768];
+    int64_t total = 0;
+    for (;;) {
+        DWORD read_now = 0;
+        if (!WinHttpReadData(hRequest, chunk, sizeof(chunk), &read_now)) {
+            result = -2;
+            goto cleanup;
+        }
+        if (read_now == 0) break;
+        int32_t ok = 0;
+        if (sink_kind == 0) {
+            ok = bs_stdout_write_bin(chunk, (size_t)read_now);
+        } else if (sink_kind == 1) {
+            ok = bs_pipe_write(sink_handle, chunk, (size_t)read_now);
+        } else {
+            ok = bs_http_server_send(sink_handle, chunk, (size_t)read_now);
+        }
+        if (!ok) {
+            result = -1;
+            goto cleanup;
+        }
+        total += (int64_t)read_now;
+    }
+    result = total;
+
+cleanup:
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    return result;
+}
+
+typedef struct {
+    char *url;
+    size_t url_len;
+    uint8_t *buf;
+    size_t cap;
+    int64_t bytes;
+    uint32_t status;
+    HANDLE thread;
+} PrefetchJob;
+
+static PrefetchJob g_prefetch = {0};
+
+static DWORD WINAPI prefetch_worker(LPVOID arg) {
+    PrefetchJob *job = (PrefetchJob *)arg;
+    const uint8_t m[] = "GET";
+    job->status = 0;
+    job->bytes = bs_http_request(
+        m, 3,
+        (const uint8_t *)job->url, job->url_len,
+        NULL, 0, NULL, 0,
+        &job->status, job->buf, job->cap
+    );
+    return 0;
+}
+
+int32_t bs_prefetch_start(const uint8_t *url, size_t url_len) {
+    if (g_prefetch.thread) {
+        WaitForSingleObject(g_prefetch.thread, INFINITE);
+        CloseHandle(g_prefetch.thread);
+        g_prefetch.thread = NULL;
+    }
+    if (!g_prefetch.buf) {
+        g_prefetch.cap = 4 * 1024 * 1024;
+        g_prefetch.buf = (uint8_t *)malloc(g_prefetch.cap);
+        if (!g_prefetch.buf) return 0;
+    }
+    free(g_prefetch.url);
+    g_prefetch.url = (char *)malloc(url_len + 1);
+    if (!g_prefetch.url) return 0;
+    memcpy(g_prefetch.url, url, url_len);
+    g_prefetch.url[url_len] = '\0';
+    g_prefetch.url_len = url_len;
+    g_prefetch.bytes = -1;
+    g_prefetch.status = 0;
+    g_prefetch.thread = CreateThread(NULL, 0, prefetch_worker, &g_prefetch, 0, NULL);
+    return g_prefetch.thread ? 1 : 0;
+}
+
+int64_t bs_prefetch_flush(uint32_t sink_kind, int64_t sink_handle) {
+    if (!g_prefetch.thread) return -2;
+    WaitForSingleObject(g_prefetch.thread, INFINITE);
+    CloseHandle(g_prefetch.thread);
+    g_prefetch.thread = NULL;
+    if (g_prefetch.status != 200 || g_prefetch.bytes <= 0) {
+        return 0;
+    }
+    int32_t ok = 0;
+    if (sink_kind == 0) {
+        ok = bs_stdout_write_bin(g_prefetch.buf, (size_t)g_prefetch.bytes);
+    } else if (sink_kind == 1) {
+        ok = bs_pipe_write(sink_handle, g_prefetch.buf, (size_t)g_prefetch.bytes);
+    } else {
+        ok = bs_http_server_send(sink_handle, g_prefetch.buf, (size_t)g_prefetch.bytes);
+    }
+    return ok ? g_prefetch.bytes : -1;
+}
+
+int64_t bs_aes128_cbc_decrypt(
+    const uint8_t *key, size_t key_len,
+    const uint8_t *iv, size_t iv_len,
+    const uint8_t *ciphertext, size_t ct_len,
+    uint8_t *out_buf, size_t out_cap
+) {
+    if (key_len != 16 || iv_len != 16 || ct_len == 0 || (ct_len % 16) != 0 || out_cap < ct_len) {
+        return -1;
+    }
+    BCRYPT_ALG_HANDLE hAlg = NULL;
+    BCRYPT_KEY_HANDLE hKey = NULL;
+    int64_t result = -1;
+
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_AES_ALGORITHM, NULL, 0) != 0) {
+        goto cleanup;
+    }
+    if (BCryptSetProperty(
+        hAlg, BCRYPT_CHAINING_MODE,
+        (PUCHAR)BCRYPT_CHAIN_MODE_CBC, sizeof(BCRYPT_CHAIN_MODE_CBC), 0
+    ) != 0) {
+        goto cleanup;
+    }
+    if (BCryptGenerateSymmetricKey(hAlg, &hKey, NULL, 0, (PUCHAR)key, (ULONG)key_len, 0) != 0) {
+        goto cleanup;
+    }
+    uint8_t iv_copy[16];
+    memcpy(iv_copy, iv, 16);
+    ULONG out_len = 0;
+    if (BCryptDecrypt(
+        hKey,
+        (PUCHAR)ciphertext, (ULONG)ct_len,
+        NULL,
+        iv_copy, 16,
+        out_buf, (ULONG)out_cap,
+        &out_len,
+        BCRYPT_BLOCK_PADDING
+    ) != 0) {
+        goto cleanup;
+    }
+    result = (int64_t)out_len;
+
+cleanup:
+    if (hKey) BCryptDestroyKey(hKey);
+    if (hAlg) BCryptCloseAlgorithmProvider(hAlg, 0);
+    return result;
 }

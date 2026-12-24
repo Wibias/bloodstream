@@ -21,6 +21,9 @@ pub struct MediaSegment {
     pub uri: str,
     pub is_ad: bool,
     pub is_prefetch: bool,
+    // AES-128 key URI (empty = unencrypted) and explicit IV hex (empty = derive from seq)
+    pub key_uri: str,
+    pub key_iv: str,
 }
 
 @derive(Eq, Show)
@@ -28,6 +31,8 @@ pub struct MediaPlaylist {
     pub target_duration_secs: u64,
     pub media_sequence: u64,
     pub has_ad_break: bool,
+    pub is_endlist: bool,
+    pub has_unsupported_encryption: bool,
     pub segments: Vec<MediaSegment>,
 }
 
@@ -40,8 +45,45 @@ pub enum HlsError {
 @derive(Copy, Eq, Show)
 pub struct SegmentFilter {
     pub skip_ads: bool,
-    pub after_seq: u64,
+    // First sequence number still wanted (inclusive)
+    pub min_seq: u64,
     pub include_prefetch: bool,
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    .None
+}
+
+/// 16-byte AES IV from an `#EXT-X-KEY` `IV=0x...` value, or the big-endian
+/// media sequence number when the playlist gives no explicit IV (RFC 8216 5.2).
+pub fn segment_iv(iv_hex: str, seq: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let h = iv_hex.trim()
+    let digits = if h.starts_with("0x") || h.starts_with("0X") { h[2..h.len()].clone() } else { h.clone() }
+    if digits.len() == 32 {
+        let ok = for i in 0..16u64 {
+            let .Some(hi) = hex_value(digits.byte(i * 2)) else { break false }
+            let .Some(lo) = hex_value(digits.byte(i * 2 + 1)) else { break false }
+            out.push(hi * 16u8 + lo)
+        } else {
+            true
+        }
+        if ok {
+            return out
+        }
+        out.clear()
+    }
+    for _ in 0..8u64 {
+        out.push(0u8)
+    }
+    for i in 0..8u64 {
+        let shift = (7 - i) * 8
+        out.push(((seq >> shift) & 255u64).to_u8())
+    }
+    out
 }
 
 priv fn hex_digit(n: u8) -> u8 {
@@ -373,6 +415,10 @@ pub fn parse_media_playlist(text: str) -> MediaPlaylist fails { HlsError } {
     let pending_dur_ms: u64 = 0
     let pending_extinf_ad = false
     let has_extinf = false
+    let is_endlist = false
+    let unsupported_enc = false
+    let key_uri = ""
+    let key_iv = ""
 
     let segments: Vec<MediaSegment> = []
 
@@ -403,6 +449,23 @@ pub fn parse_media_playlist(text: str) -> MediaPlaylist fails { HlsError } {
                 in_daterange_ad = true
                 has_ad_break = true
             }
+        } else if line.starts_with("#EXT-X-ENDLIST") {
+            is_endlist = true
+        } else if line.starts_with("#EXT-X-KEY:") {
+            let attrs = line[11..line.len()]
+            let method = std.text.ascii_upper_str(find_attr(attrs, "METHOD") ?? "NONE")
+            if method == "AES-128" {
+                key_uri = find_attr(attrs, "URI") ?? ""
+                key_iv = find_attr(attrs, "IV") ?? ""
+                if key_uri.is_empty() {
+                    unsupported_enc = true
+                }
+            } else if method == "NONE" {
+                key_uri = ""
+                key_iv = ""
+            } else {
+                unsupported_enc = true
+            }
         } else if line.starts_with("#EXT-X-SCTE35-OUT") {
             in_scte_ad = true
             has_ad_break = true
@@ -425,6 +488,8 @@ pub fn parse_media_playlist(text: str) -> MediaPlaylist fails { HlsError } {
                     uri: uri.clone(),
                     is_ad: ad,
                     is_prefetch: true,
+                    key_uri: key_uri.clone(),
+                    key_iv: key_iv.clone(),
                 })
                 next_seq += 1
             }
@@ -455,6 +520,8 @@ pub fn parse_media_playlist(text: str) -> MediaPlaylist fails { HlsError } {
                 uri: line.clone(),
                 is_ad: ad,
                 is_prefetch: false,
+                key_uri: key_uri.clone(),
+                key_iv: key_iv.clone(),
             })
             next_seq += 1
             has_extinf = false
@@ -466,6 +533,8 @@ pub fn parse_media_playlist(text: str) -> MediaPlaylist fails { HlsError } {
         target_duration_secs: target_dur,
         media_sequence: media_seq,
         has_ad_break,
+        is_endlist,
+        has_unsupported_encryption: unsupported_enc,
         segments: move segments,
     }
 }
@@ -477,7 +546,7 @@ pub fn filter_live_segments(
     let out: Vec<MediaSegment> = []
     for i in 0..segments.len() {
         let seg = segments[i]
-        if seg.seq <= options.after_seq {
+        if seg.seq < options.min_seq {
             continue
         }
         if options.skip_ads && seg.is_ad {
@@ -492,6 +561,8 @@ pub fn filter_live_segments(
             uri: seg.uri.clone(),
             is_ad: seg.is_ad,
             is_prefetch: seg.is_prefetch,
+            key_uri: seg.key_uri.clone(),
+            key_iv: seg.key_iv.clone(),
         })
     }
     out

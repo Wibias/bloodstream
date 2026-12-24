@@ -21,13 +21,49 @@ test "parse_media_playlist filters stitched ads and keeps prefetch" {
     assert pl.has_ad_break
     let live = filter_live_segments(pl.segments.view_of(), SegmentFilter {
         skip_ads: true,
-        after_seq: 99,
+        min_seq: 100,
         include_prefetch: true,
     })
     assert live.len() == 3
     assert live[0].seq == 100
     assert live[1].seq == 102
     assert live[2].seq == 103
+    assert !pl.is_endlist
+}
+
+test "parse_media_playlist detects ENDLIST VODs and AES-128 keys" {
+    let p = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x000102030405060708090a0b0c0d0e0f\n#EXTINF:10.0,\nseg0.ts\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:10.0,\nseg1.ts\n#EXT-X-ENDLIST\n"
+    let pl = parse_media_playlist(p)?
+    assert pl.is_endlist
+    assert !pl.has_unsupported_encryption
+    assert pl.segments.len() == 2
+    assert pl.segments[0].key_uri == "key.bin"
+    assert pl.segments[1].key_uri == ""
+    let all = filter_live_segments(pl.segments.view_of(), SegmentFilter {
+        skip_ads: true,
+        min_seq: 0,
+        include_prefetch: false,
+    })
+    assert all.len() == 2
+
+    let iv = segment_iv(pl.segments[0].key_iv, 0)
+    assert iv.len() == 16
+    assert iv[1] == 1u8
+    assert iv[15] == 15u8
+    let seq_iv = segment_iv("", 258)
+    assert seq_iv[14] == 1u8
+    assert seq_iv[15] == 2u8
+
+    let sample = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://x\"\n#EXTINF:4.0,\na.ts\n"
+    let spl = parse_media_playlist(sample)?
+    assert spl.has_unsupported_encryption
+}
+
+test "select_variant walks Streamlink comma fallback lists" {
+    let m = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,VIDEO=\"720p\"\nhttps://edge/720.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=852x480,VIDEO=\"480p\"\nhttps://edge/480.m3u8\n"
+    let vars = parse_master_playlist(m)?
+    assert select_variant(vars.view_of(), "1080p60,1080p,720p,worst") == .Some(0)
+    assert select_variant(vars.view_of(), "1440p,480p") == .Some(1)
 }
 
 test "resolve_url handles absolute, protocol-relative, root-relative, and directory-relative URIs" {
@@ -59,7 +95,7 @@ test "prop: filter_live_segments with skip_ads never emits ads and is strictly i
     let after = base_seq + t.uint_span(0, count)
     let filtered = filter_live_segments(pl.segments.view_of(), SegmentFilter {
         skip_ads: true,
-        after_seq: after,
+        min_seq: after + 1,
         include_prefetch: true,
     })
     let prev = after
