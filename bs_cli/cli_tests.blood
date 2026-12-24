@@ -66,3 +66,23 @@ test "detect_plugin routes Twitch, Kick, YouTube, and generic HLS URLs" {
     assert detect_plugin("hls://cdn.example.com/live/stream.m3u8", .Auto) == .GenericHls
     assert detect_plugin("forsen", .Kick) == .Kick
 }
+
+test "parse_args handles inline --flag=value syntax and --hls-live-edge" {
+    let args: Vec<str> = [
+        "--player-external-http",
+        "--player-external-http-interface=127.0.0.1",
+        "--player-external-http-port=55555",
+        "--hls-live-edge=4",
+        "--plugin=hls",
+        "https://cdn.example.com/live/master.m3u8",
+        "1080p,720p,worst",
+    ]
+    let opts = parse_args(args.view_of())
+    assert opts.mode == .ExternalHttp
+    assert opts.http_interface == "127.0.0.1"
+    assert opts.http_port == 55555u32
+    assert opts.hls_live_edge == 4
+    assert opts.plugin == .GenericHls
+    assert opts.url_or_channel == "https://cdn.example.com/live/master.m3u8"
+    assert opts.quality == "1080p,720p,worst"
+}
