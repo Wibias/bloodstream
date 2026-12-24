@@ -169,6 +169,11 @@ test "parse_args handles HTTP proxy/headers/cookies/timeout, passthrough, contin
 test "detect_plugin routes DASH .mpd and build_ffmpeg_mux_cmdline formats separate audio mux" {
     assert detect_plugin("https://cdn.example.com/live/manifest.mpd", .Auto) == .Dash
     assert detect_plugin("dash://cdn.example.com/stream.mpd", .Auto) == .Dash
-    let mux = build_ffmpeg_mux_cmdline("ffmpeg", "https://v.m3u8", "https://a.m3u8", "out.ts")
+    let mux = build_ffmpeg_mux_cmdline(MuxConfig {
+        ffmpeg: "ffmpeg",
+        video_url: "https://v.m3u8",
+        audio_url: "https://a.m3u8",
+        output_file: "out.ts",
+    })
     assert mux == "ffmpeg -loglevel error -i \"https://v.m3u8\" -i \"https://a.m3u8\" -c copy -y -f mpegts \"out.ts\""
 }

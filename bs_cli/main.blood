@@ -575,18 +575,26 @@ pub fn build_passthrough_cmdline(player: str, player_args: str, url: str) -> str
     }
 }
 
-pub fn build_ffmpeg_mux_cmdline(ffmpeg: str, video_url: str, audio_url: str, output_file: str) -> str {
-    let ff = if ffmpeg.contains(" ") && !ffmpeg.starts_with("\"") {
-        "\"${ffmpeg}\""
+@derive(Eq, Show)
+pub struct MuxConfig {
+    pub ffmpeg: str,
+    pub video_url: str,
+    pub audio_url: str,
+    pub output_file: str,
+}
+
+pub fn build_ffmpeg_mux_cmdline(config: MuxConfig) -> str {
+    let ff = if config.ffmpeg.contains(" ") && !config.ffmpeg.starts_with("\"") {
+        "\"${config.ffmpeg}\""
     } else {
-        ffmpeg.clone()
+        config.ffmpeg.clone()
     }
-    let target = if output_file.is_empty() {
+    let target = if config.output_file.is_empty() {
         "-f mpegts -"
     } else {
-        "-y -f mpegts \"${output_file}\""
+        "-y -f mpegts \"${config.output_file}\""
     }
-    "${ff} -loglevel error -i \"${video_url}\" -i \"${audio_url}\" -c copy ${target}"
+    "${ff} -loglevel error -i \"${config.video_url}\" -i \"${config.audio_url}\" -c copy ${target}"
 }
 
 pub fn format_extra_http_headers(headers: [str], cookies: [str]) -> str {
@@ -1343,7 +1351,12 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
 
     if !chosen.audio_uri.is_empty() && (opts.mode == .File || opts.mode == .Stdout) {
         let out_target = if opts.mode == .File { opts.output_path.clone() } else { "" }
-        let mux_cmd = build_ffmpeg_mux_cmdline(opts.ffmpeg_path, chosen.uri, chosen.audio_uri, out_target)
+        let mux_cmd = build_ffmpeg_mux_cmdline(MuxConfig {
+            ffmpeg: opts.ffmpeg_path.clone(),
+            video_url: chosen.uri.clone(),
+            audio_url: chosen.audio_uri.clone(),
+            output_file: out_target,
+        })
         log_info(opts.quiet, "[bloodstream:${plugin_label(kind)}] Muxing separate audio+video via ffmpeg")
         let rc = bs_win.StreamIo.run_player_direct(mux_cmd)
         return if rc == 0i32 { 0u8 } else { 1u8 }
