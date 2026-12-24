@@ -2,6 +2,17 @@
 
 All notable changes to **Bloodstream** are documented in this file.
 
+## [0.2.0] - 2026-12-24
+
+### Added
+- **Direct HTTP Progressive Streaming (`bs_cli`):**
+  - Added `PluginKind.HttpStream` (`--plugin http` / `--plugin httpstream`) supporting `httpstream://` URLs and direct progressive media URLs (`.mp4`, `.ts`, `.flv`, `.mkv`, `.webm`, `.m4v`, `.mp3`, `.aac`).
+  - Added zero-copy 32 KiB chunked progressive playback (`stream_progressive_url`) across player stdin, `--stdout`, `--player-external-http`, `-o`/`--output`, `-r`/`--record`, and `--player-passthrough`.
+- **Twitch Clips (`bs_twitch`):**
+  - Added `clips.twitch.tv/<slug>` and `twitch.tv/<channel>/clip/<slug>` support via Twitch GraphQL `VideoAccessToken_Clip`, resolving signed MP4 quality variants (`1080p60`, `720p`, `480p`, `360p`) through the progressive HTTP streaming path.
+- **LL-HLS Partial Segments (`bs_hls`):**
+  - Added `#EXT-X-PART` parsing (including `DURATION`, `URI`, and optional `BYTERANGE`), enabled when `--low-latency` / `--twitch-low-latency` is active.
+
 ## [0.1.0] - 2026-12-24
 
 ### Added
