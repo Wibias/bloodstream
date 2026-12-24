@@ -56,4 +56,12 @@ bloodstream --list-streams https://kick.com/xqc
 # Generic HLS (.m3u8 / hls://)
 bloodstream --list-streams https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8
 bloodstream --stdout hls://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8 best | mpv -
+
+# Rillmux Fast-Start mode (loopback HTTP server)
+bloodstream --twitch-low-latency --player-external-http --player-external-http-interface 127.0.0.1 --player-external-http-port 54321 https://twitch.tv/bobross 1080p60,720p60,worst
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE). Built with [Blood](https://github.com/anomalyco/blood) (MIT).
+

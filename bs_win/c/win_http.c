@@ -1,4 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
 #include <stdint.h>
@@ -265,5 +267,108 @@ int32_t bs_pipe_write(int64_t handle, const uint8_t *data, size_t len) {
 void bs_pipe_close(int64_t handle) {
     if (handle > 0) {
         CloseHandle((HANDLE)(uintptr_t)handle);
+    }
+}
+
+// --- Loopback HTTP server for Rillmux fast-start (--player-external-http) ---
+
+static int g_wsa_init = 0;
+
+static int ensure_wsa(void) {
+    if (!g_wsa_init) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+            return 0;
+        }
+        g_wsa_init = 1;
+    }
+    return 1;
+}
+
+int64_t bs_http_server_listen(const uint8_t *host, size_t host_len, uint32_t port) {
+    if (!ensure_wsa()) return -1;
+    char ip[64];
+    if (host && host_len > 0 && host_len < sizeof(ip)) {
+        memcpy(ip, host, host_len);
+        ip[host_len] = '\0';
+    } else {
+        strcpy(ip, "127.0.0.1");
+    }
+
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return -(int64_t)WSAGetLastError();
+
+    int yes = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    }
+
+    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) == SOCKET_ERROR) {
+        int err = WSAGetLastError();
+        closesocket(s);
+        return -(int64_t)err;
+    }
+    if (listen(s, 4) == SOCKET_ERROR) {
+        int err = WSAGetLastError();
+        closesocket(s);
+        return -(int64_t)err;
+    }
+    return (int64_t)(uintptr_t)s;
+}
+
+int64_t bs_http_server_accept_stream(int64_t listen_handle) {
+    if (listen_handle <= 0) return -1;
+    SOCKET ls = (SOCKET)(uintptr_t)listen_handle;
+    SOCKET cs = accept(ls, NULL, NULL);
+    closesocket(ls);
+    if (cs == INVALID_SOCKET) return -(int64_t)WSAGetLastError();
+
+    // Drain the incoming HTTP GET request headers
+    char req_buf[4096];
+    int total = 0;
+    while (total < (int)sizeof(req_buf) - 1) {
+        int n = recv(cs, req_buf + total, (int)sizeof(req_buf) - 1 - total, 0);
+        if (n <= 0) break;
+        total += n;
+        req_buf[total] = '\0';
+        if (strstr(req_buf, "\r\n\r\n") != NULL) break;
+    }
+
+    const char *hdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: video/mp2t\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Connection: close\r\n\r\n";
+    int hdr_len = (int)strlen(hdr);
+    if (send(cs, hdr, hdr_len, 0) <= 0) {
+        int err = WSAGetLastError();
+        closesocket(cs);
+        return -(int64_t)err;
+    }
+    return (int64_t)(uintptr_t)cs;
+}
+
+int32_t bs_http_server_send(int64_t client_handle, const uint8_t *data, size_t len) {
+    if (client_handle <= 0) return 0;
+    SOCKET cs = (SOCKET)(uintptr_t)client_handle;
+    size_t sent_total = 0;
+    while (sent_total < len) {
+        int chunk = (int)((len - sent_total) > 65536 ? 65536 : (len - sent_total));
+        int n = send(cs, (const char *)(data + sent_total), chunk, 0);
+        if (n <= 0) return 0;
+        sent_total += (size_t)n;
+    }
+    return 1;
+}
+
+void bs_http_server_close(int64_t handle) {
+    if (handle > 0) {
+        closesocket((SOCKET)(uintptr_t)handle);
     }
 }

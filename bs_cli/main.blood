@@ -2,11 +2,13 @@ namespace bs_cli
 
 // Bloodstream — lightweight native Blood replacement for Streamlink (Windows x64).
 // Plugins: Twitch, Kick, YouTube Live, and Generic HLS (.m3u8 / hls://).
+// Drop-in compatible with Rillmux's fast-start (`--player-external-http`) and mpv pipe modes.
 
 @derive(Copy, Eq, Show)
 pub enum OutputMode {
     Player,
     Stdout,
+    ExternalHttp,
     StreamUrl,
     ListStreams,
 }
@@ -28,11 +30,16 @@ pub struct CliOptions {
     pub plugin: PluginKind,
     pub player: str,
     pub player_args: str,
+    pub http_interface: str,
+    pub http_port: u32,
+    pub config_path: str,
     pub low_latency: bool,
     pub skip_ads: bool,
+    pub hls_live_edge: u64,
     pub oauth_token: str,
     pub max_segments: u64,
     pub show_help: bool,
+    pub show_version: bool,
 }
 
 pub fn default_options() -> CliOptions {
@@ -43,11 +50,16 @@ pub fn default_options() -> CliOptions {
         plugin: .Auto,
         player: "mpv",
         player_args: "",
+        http_interface: "127.0.0.1",
+        http_port: 8080u32,
+        config_path: "",
         low_latency: false,
         skip_ads: true,
+        hls_live_edge: 2u64,
         oauth_token: "",
         max_segments: 0,
         show_help: false,
+        show_version: false,
     }
 }
 
@@ -86,17 +98,67 @@ priv fn plugin_label(kind: PluginKind) -> str {
     }
 }
 
+priv fn flag_takes_value(flag: str) -> bool {
+    flag == "--config"
+        || flag == "--webbrowser"
+        || flag == "--webbrowser-headless"
+        || flag == "--webbrowser-executable"
+        || flag == "--retry-streams"
+        || flag == "--retry-max"
+        || flag == "--stream-segment-threads"
+        || flag == "--title"
+        || flag == "--loglevel"
+        || flag == "-l"
+        || flag == "--player-external-http-continuous"
+        || flag == "--twitch-api-header"
+        || flag == "--hls-playlist-reload-attempts"
+}
+
+pub fn extract_oauth_from_config(content: str) -> str {
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.contains("Authorization=OAuth ") {
+            let idx = line.find("Authorization=OAuth ") catch { NotFound { .. } => continue }
+            let tok = line[(idx + 20)..line.len()].trim()
+            if !tok.is_empty() {
+                return tok.clone()
+            }
+        }
+    }
+    ""
+}
+
 pub fn parse_args(args: [str]) -> CliOptions {
     let opts = default_options()
     let pos_count: u64 = 0
     let i: u64 = 0
     while i < args.len() {
-        let a = args[i]
+        let raw = args[i]
+        // Split `--key=value` if present
+        let eq_pos = if raw.starts_with("--") {
+            raw.find("=") catch { NotFound { .. } => raw.len() }
+        } else {
+            raw.len()
+        }
+        let a = raw[0..eq_pos]
+        let has_inline = eq_pos < raw.len()
+        let inline_val = if has_inline { raw[(eq_pos + 1)..raw.len()] } else { "" }
+
         if a == "-h" || a == "--help" {
             opts.show_help = true
             i += 1
+        } else if a == "-V" || a == "--version" {
+            opts.show_version = true
+            i += 1
         } else if a == "--stdout" || a == "-O" {
             opts.mode = .Stdout
+            i += 1
+        } else if a == "--player-external-http" {
+            opts.mode = .ExternalHttp
             i += 1
         } else if a == "--stream-url" {
             opts.mode = .StreamUrl
@@ -113,31 +175,95 @@ pub fn parse_args(args: [str]) -> CliOptions {
         } else if a == "--allow-ads" {
             opts.skip_ads = false
             i += 1
-        } else if a == "--plugin" && i + 1 < args.len() {
-            opts.plugin = parse_plugin_name(args[i + 1])
-            i += 2
-        } else if (a == "--player" || a == "-p") && i + 1 < args.len() {
-            opts.player = args[i + 1].clone()
-            i += 2
-        } else if (a == "--player-args" || a == "-a") && i + 1 < args.len() {
-            opts.player_args = args[i + 1].clone()
-            i += 2
-        } else if a == "--oauth" && i + 1 < args.len() {
-            opts.oauth_token = args[i + 1].clone()
-            i += 2
-        } else if a == "--max-segments" && i + 1 < args.len() {
-            opts.max_segments = std.num.parse_u64(args[i + 1]) catch {
+        } else if a == "--player-external-http-interface" {
+            if has_inline {
+                opts.http_interface = inline_val.clone()
+                i += 1
+            } else if i + 1 < args.len() {
+                opts.http_interface = args[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if a == "--player-external-http-port" {
+            let v = if has_inline { inline_val } else if i + 1 < args.len() { args[i + 1] } else { "" }
+            opts.http_port = (std.num.parse_u64(v) catch {
+                std.Malformed { .. } => 8080u64
+                std.Overflow { .. } => 8080u64
+            }).to_u32()
+            i += if has_inline || i + 1 >= args.len() { 1 } else { 2 }
+        } else if a == "--hls-live-edge" {
+            let v = if has_inline { inline_val } else if i + 1 < args.len() { args[i + 1] } else { "" }
+            let parsed = std.num.parse_u64(v) catch {
+                std.Malformed { .. } => 2u64
+                std.Overflow { .. } => 2u64
+            }
+            if parsed > 0 {
+                opts.hls_live_edge = parsed
+            }
+            i += if has_inline || i + 1 >= args.len() { 1 } else { 2 }
+        } else if a == "--config" {
+            if has_inline {
+                opts.config_path = inline_val.clone()
+                i += 1
+            } else if i + 1 < args.len() {
+                opts.config_path = args[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if a == "--plugin" {
+            let v = if has_inline { inline_val } else if i + 1 < args.len() { args[i + 1] } else { "" }
+            opts.plugin = parse_plugin_name(v)
+            i += if has_inline || i + 1 >= args.len() { 1 } else { 2 }
+        } else if a == "--player" || a == "-p" {
+            if has_inline {
+                opts.player = inline_val.clone()
+                i += 1
+            } else if i + 1 < args.len() {
+                opts.player = args[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if a == "--player-args" || a == "-a" {
+            if has_inline {
+                opts.player_args = inline_val.clone()
+                i += 1
+            } else if i + 1 < args.len() {
+                opts.player_args = args[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if a == "--oauth" {
+            if has_inline {
+                opts.oauth_token = inline_val.clone()
+                i += 1
+            } else if i + 1 < args.len() {
+                opts.oauth_token = args[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if a == "--max-segments" {
+            let v = if has_inline { inline_val } else if i + 1 < args.len() { args[i + 1] } else { "" }
+            opts.max_segments = std.num.parse_u64(v) catch {
                 std.Malformed { .. } => 0u64
                 std.Overflow { .. } => 0u64
             }
-            i += 2
-        } else if a.starts_with("--") {
-            i += 1
+            i += if has_inline || i + 1 >= args.len() { 1 } else { 2 }
+        } else if a.starts_with("-") {
+            if !has_inline && flag_takes_value(a) && i + 1 < args.len() {
+                i += 2
+            } else {
+                i += 1
+            }
         } else {
             if pos_count == 0 {
-                opts.url_or_channel = a.clone()
+                opts.url_or_channel = raw.clone()
             } else if pos_count == 1 {
-                opts.quality = a.clone()
+                opts.quality = raw.clone()
             }
             pos_count += 1
             i += 1
@@ -172,24 +298,32 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_line("Usage: bloodstream [OPTIONS] <url|channel> [quality]")?
     print_line("")?
     print_line("Options:")?
-    print_line("  -p, --player <PATH>       Player executable (default: mpv)")?
-    print_line("  -a, --player-args <ARGS>  Arguments forwarded to player before '-'")?
-    print_line("  -O, --stdout              Stream raw MPEG-TS bytes to stdout")?
-    print_line("  --stream-url              Print resolved HLS variant playlist URL")?
-    print_line("  --list-streams            List available qualities for the stream")?
-    print_line("  --plugin <NAME>           Force plugin: twitch | kick | youtube | hls")?
-    print_line("  --twitch-low-latency      Enable fast_bread & Twitch prefetch segments")?
-    print_line("  --twitch-disable-ads      Skip Twitch stitched ads (default: on)")?
-    print_line("  --allow-ads               Do not filter Twitch stitched ads")?
-    print_line("  --oauth <TOKEN>           Optional Twitch OAuth token")?
-    print_line("  --max-segments <N>        Stop cleanly after streaming N segments")?
+    print_line("  -V, --version                     Print version and exit")?
+    print_line("  -p, --player <PATH>               Player executable (default: mpv)")?
+    print_line("  -a, --player-args <ARGS>          Arguments forwarded to player before '-'")?
+    print_line("  -O, --stdout                      Stream raw MPEG-TS bytes to stdout")?
+    print_line("  --player-external-http            Serve MPEG-TS over local HTTP (Rillmux fast-start)")?
+    print_line("  --player-external-http-interface  Bind address (default: 127.0.0.1)")?
+    print_line("  --player-external-http-port <P>   Bind port (default: 8080)")?
+    print_line("  --stream-url                      Print resolved HLS variant playlist URL")?
+    print_line("  --list-streams                    List available qualities for the stream")?
+    print_line("  --plugin <NAME>                   Force plugin: twitch | kick | youtube | hls")?
+    print_line("  --twitch-low-latency              Enable fast_bread & Twitch prefetch segments")?
+    print_line("  --twitch-disable-ads              Skip Twitch stitched ads (default: on)")?
+    print_line("  --allow-ads                       Do not filter Twitch stitched ads")?
+    print_line("  --hls-live-edge <N>               Segments from live edge (default: 2)")?
+    print_line("  --config <FILE>                   Read Streamlink config (extracts OAuth header)")?
+    print_line("  --oauth <TOKEN>                   Optional Twitch OAuth token")?
+    print_line("  --max-segments <N>                Stop cleanly after streaming N segments")?
 }
 
 priv fn stream_hls_loop(
     playlist_url: str,
     opts: CliOptions,
-) -> u8 needs { bs_win.HttpClient, bs_win.StreamIo } {
+) -> u8 needs { std.sys.Stdio, bs_win.HttpClient, bs_win.StreamIo } {
     let player_handle: i64 = 0i64
+    let http_client_handle: i64 = 0i64
+
     if opts.mode == .Player {
         let cmdline = build_player_cmdline(opts.player, opts.player_args)
         bs_win.StreamIo.log_err("[bloodstream] Launching player: ${cmdline}")
@@ -204,6 +338,34 @@ priv fn stream_hls_loop(
             }
         }
         player_handle = h
+    } else if opts.mode == .ExternalHttp {
+        let ls = bs_win.StreamIo.http_listen(opts.http_interface, opts.http_port) catch {
+            bs_win.OsError.Win32 { code } => {
+                bs_win.StreamIo.log_err("[bloodstream] Failed to bind HTTP server on ${opts.http_interface}:${opts.http_port} (Win32 ${code})")
+                return 1u8
+            }
+            bs_win.OsError.InvalidUtf8 => {
+                bs_win.StreamIo.log_err("[bloodstream] Invalid HTTP bind address")
+                return 1u8
+            }
+        }
+        // Print exact Streamlink-compatible URL line that Rillmux's fast-start watcher expects
+        let url_line = "[cli][info] Starting server, access with one of:\n[cli][info]  http://${opts.http_interface}:${opts.http_port}/\n"
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(url_line).view_of()) catch {
+            std.sys.IoError { .. } => {
+                bs_win.StreamIo.log_err("[cli][info]  http://${opts.http_interface}:${opts.http_port}/")
+            }
+        }
+        let cs = bs_win.StreamIo.http_accept_stream(ls) catch {
+            bs_win.OsError.Win32 { code } => {
+                bs_win.StreamIo.log_err("[bloodstream] Failed accepting HTTP player connection (Win32 ${code})")
+                return 1u8
+            }
+            bs_win.OsError.InvalidUtf8 => {
+                return 1u8
+            }
+        }
+        http_client_handle = cs
     }
 
     // Reusable 4 MiB segment buffer (zero per-segment heap allocations in steady state)
@@ -270,8 +432,9 @@ priv fn stream_hls_loop(
 
         if !initialized && !pl.segments.is_empty() {
             let n = pl.segments.len()
-            if n > 2 {
-                last_seq = pl.segments[n - 3].seq
+            let edge = if opts.hls_live_edge > 0 { opts.hls_live_edge } else { 2u64 }
+            if n > edge {
+                last_seq = pl.segments[n - edge - 1].seq
             } else if pl.segments[0].seq > 0 {
                 last_seq = pl.segments[0].seq - 1
             }
@@ -314,11 +477,13 @@ priv fn stream_hls_loop(
             }
             let ok = if opts.mode == .Stdout {
                 bs_win.StreamIo.write_stdout_bin(seg_buf.items.slice(0, nbytes))
+            } else if opts.mode == .ExternalHttp {
+                bs_win.StreamIo.http_send(http_client_handle, seg_buf.items.slice(0, nbytes))
             } else {
                 bs_win.StreamIo.write_player(player_handle, seg_buf.items.slice(0, nbytes))
             }
             if !ok {
-                bs_win.StreamIo.log_err("[bloodstream] Output pipe closed, exiting.")
+                bs_win.StreamIo.log_err("[bloodstream] Output disconnected, exiting.")
                 break true
             }
             if seg.seq > last_seq {
@@ -338,6 +503,9 @@ priv fn stream_hls_loop(
 
     if player_handle > 0i64 {
         bs_win.StreamIo.close_player(player_handle)
+    }
+    if http_client_handle > 0i64 {
+        bs_win.StreamIo.http_close(http_client_handle)
     }
     0u8
 }
@@ -409,11 +577,31 @@ priv fn resolve_variants(
     }
 }
 
-priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, bs_win.HttpClient, bs_win.StreamIo } fails { std.sys.IoError } {
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, bs_win.HttpClient, bs_win.StreamIo } fails { std.sys.IoError } {
     let opts = parse_args(args)
+    if opts.show_version {
+        print_line("bloodstream 0.1.0")?
+        return 0u8
+    }
     if opts.show_help || opts.url_or_channel.is_empty() {
         print_usage()?
         return 0u8
+    }
+
+    // Load optional Streamlink auth config passed by Rillmux (`--config <path>`)
+    if opts.oauth_token.is_empty() && !opts.config_path.is_empty() {
+        let cfg_opt: Option<str> = try std.sys.Fs.read_text(opts.config_path)
+        match cfg_opt {
+            .Some(cfg_text) => {
+                let tok = extract_oauth_from_config(cfg_text)
+                if !tok.is_empty() {
+                    opts.oauth_token = tok
+                }
+            }
+            .None => {
+                bs_win.StreamIo.log_err("[bloodstream] Warning: could not read --config '${opts.config_path}'")
+            }
+        }
     }
 
     let kind = detect_plugin(opts.url_or_channel, opts.plugin)

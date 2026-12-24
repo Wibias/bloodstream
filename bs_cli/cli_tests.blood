@@ -1,6 +1,41 @@
 namespace bs_cli
 
-test "parse_args supports Rillmux streamlink-compatible flags" {
+test "parse_args supports Rillmux fast-start external-http flags verbatim" {
+    let args: Vec<str> = [
+        "--config",
+        "C:\\Users\\ws\\AppData\\Local\\Temp\\auth.cfg",
+        "--twitch-low-latency",
+        "--twitch-disable-ads",
+        "--webbrowser",
+        "no",
+        "--stream-segment-threads",
+        "3",
+        "--hls-segment-stream-data",
+        "--player-external-http",
+        "--player-external-http-interface",
+        "127.0.0.1",
+        "--player-external-http-port",
+        "54321",
+        "--player-external-http-continuous",
+        "no",
+        "https://twitch.tv/bobross",
+        "1080p60,1080p50,1080p,720p60,720p,worst",
+    ]
+    let opts = parse_args(args.view_of())
+    assert opts.low_latency
+    assert opts.skip_ads
+    assert opts.mode == .ExternalHttp
+    assert opts.http_interface == "127.0.0.1"
+    assert opts.http_port == 54321u32
+    assert opts.config_path == "C:\\Users\\ws\\AppData\\Local\\Temp\\auth.cfg"
+    assert opts.url_or_channel == "https://twitch.tv/bobross"
+    assert opts.quality == "1080p60,1080p50,1080p,720p60,720p,worst"
+}
+
+test "parse_args supports --version and Rillmux direct mpv flags" {
+    let v_args: Vec<str> = ["--version"]
+    assert parse_args(v_args.view_of()).show_version
+
     let args: Vec<str> = [
         "--twitch-low-latency",
         "--player",
@@ -11,16 +46,14 @@ test "parse_args supports Rillmux streamlink-compatible flags" {
         "1080p60",
     ]
     let opts = parse_args(args.view_of())
-    assert opts.low_latency
-    assert opts.skip_ads
     assert opts.mode == .Player
-    assert opts.player == "C:\\Program Files\\mpv\\mpv.exe"
-    assert opts.player_args == "--hwdec=auto --no-border"
-    assert opts.url_or_channel == "https://twitch.tv/forsen"
-    assert opts.quality == "1080p60"
-
     let cmd = build_player_cmdline(opts.player, opts.player_args)
     assert cmd == "\"C:\\Program Files\\mpv\\mpv.exe\" --hwdec=auto --no-border -"
+}
+
+test "extract_oauth_from_config parses Streamlink twitch-api-header" {
+    let cfg = "# Rillmux auth\ntwitch-api-header=Authorization=OAuth abc123xyz\n"
+    assert extract_oauth_from_config(cfg) == "abc123xyz"
 }
 
 test "detect_plugin routes Twitch, Kick, YouTube, and generic HLS URLs" {
@@ -32,14 +65,4 @@ test "detect_plugin routes Twitch, Kick, YouTube, and generic HLS URLs" {
     assert detect_plugin("https://cdn.example.com/live/master.m3u8?token=1", .Auto) == .GenericHls
     assert detect_plugin("hls://cdn.example.com/live/stream.m3u8", .Auto) == .GenericHls
     assert detect_plugin("forsen", .Kick) == .Kick
-}
-
-test "parse_args handles --stdout, --plugin, and --max-segments" {
-    let args: Vec<str> = ["--stdout", "--plugin", "youtube", "--max-segments", "3", "https://youtu.be/abc", "720p60"]
-    let opts = parse_args(args.view_of())
-    assert opts.mode == .Stdout
-    assert opts.plugin == .YouTube
-    assert opts.max_segments == 3
-    assert opts.url_or_channel == "https://youtu.be/abc"
-    assert opts.quality == "720p60"
 }

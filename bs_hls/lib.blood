@@ -264,11 +264,7 @@ pub fn parse_master_playlist(text: str) -> Vec<StreamVariant> fails { HlsError }
     variants
 }
 
-pub fn select_variant(variants: [StreamVariant], quality: str) -> Option<u64> {
-    if variants.is_empty() {
-        return .None
-    }
-    let want = std.text.ascii_lower_str(quality.trim())
+priv fn select_single_variant(variants: [StreamVariant], want: str) -> Option<u64> {
     if want == "audio_only" {
         for i in 0..variants.len() {
             if variants[i].is_audio_only {
@@ -315,7 +311,25 @@ pub fn select_variant(variants: [StreamVariant], quality: str) -> Option<u64> {
             return .Some(i)
         }
     }
-    select_variant(variants, "best")
+    .None
+}
+
+pub fn select_variant(variants: [StreamVariant], quality: str) -> Option<u64> {
+    if variants.is_empty() {
+        return .None
+    }
+    // Support Streamlink comma-separated fallback lists (e.g. "1080p60,1080p,720p60,worst")
+    let parts = quality.split(",")
+    for i in 0..parts.len() {
+        let want = std.text.ascii_lower_str(parts[i].trim())
+        if want.is_empty() {
+            continue
+        }
+        if select_single_variant(variants, want) is .Some(idx) {
+            return .Some(idx)
+        }
+    }
+    select_single_variant(variants, "best")
 }
 
 priv fn is_twitch_ad_daterange(line: str) -> bool {
@@ -458,18 +472,18 @@ pub fn parse_media_playlist(text: str) -> MediaPlaylist fails { HlsError } {
 
 pub fn filter_live_segments(
     segments: [MediaSegment],
-    opts: SegmentFilter,
+    options: SegmentFilter,
 ) -> Vec<MediaSegment> {
     let out: Vec<MediaSegment> = []
     for i in 0..segments.len() {
         let seg = segments[i]
-        if seg.seq <= opts.after_seq {
+        if seg.seq <= options.after_seq {
             continue
         }
-        if opts.skip_ads && seg.is_ad {
+        if options.skip_ads && seg.is_ad {
             continue
         }
-        if !opts.include_prefetch && seg.is_prefetch {
+        if !options.include_prefetch && seg.is_prefetch {
             continue
         }
         out.push(MediaSegment {

@@ -29,6 +29,10 @@ pub extern service WinNative {
     fn pipe_spawn(cmd: [u8]) -> i64 = "bs_pipe_spawn"
     fn pipe_write(handle: i64, data: [u8]) -> i32 = "bs_pipe_write"
     fn pipe_close(handle: i64) = "bs_pipe_close"
+    fn http_server_listen(host: [u8], port: u32) -> i64 = "bs_http_server_listen"
+    fn http_server_accept_stream(listen_handle: i64) -> i64 = "bs_http_server_accept_stream"
+    fn http_server_send(client_handle: i64, data: [u8]) -> i32 = "bs_http_server_send"
+    fn http_server_close(handle: i64) = "bs_http_server_close"
 }
 
 pub service HttpClient {
@@ -44,6 +48,10 @@ pub service StreamIo {
     fn spawn_player(cmdline: str) -> i64 fails { OsError }
     fn write_player(handle: i64, data: [u8]) -> bool
     fn close_player(handle: i64)
+    fn http_listen(host: str, port: u32) -> i64 fails { OsError }
+    fn http_accept_stream(listen_handle: i64) -> i64 fails { OsError }
+    fn http_send(client_handle: i64, data: [u8]) -> bool
+    fn http_close(handle: i64)
 }
 
 pub layer WinHttpClient: HttpClient needs { WinNative } {
@@ -152,5 +160,30 @@ pub layer WinStreamIo: StreamIo needs { WinNative } {
 
     fn close_player(handle: i64) {
         WinNative.pipe_close(handle)
+    }
+
+    fn http_listen(host: str, port: u32) -> i64 fails { OsError } {
+        let h = std.bytes.of_str(host)
+        let sock = WinNative.http_server_listen(h.view_of(), port)
+        if sock <= 0i64 {
+            fail .Win32 { code: -sock }
+        }
+        sock
+    }
+
+    fn http_accept_stream(listen_handle: i64) -> i64 fails { OsError } {
+        let sock = WinNative.http_server_accept_stream(listen_handle)
+        if sock <= 0i64 {
+            fail .Win32 { code: -sock }
+        }
+        sock
+    }
+
+    fn http_send(client_handle: i64, data: [u8]) -> bool {
+        WinNative.http_server_send(client_handle, data) != 0i32
+    }
+
+    fn http_close(handle: i64) {
+        WinNative.http_server_close(handle)
     }
 }
