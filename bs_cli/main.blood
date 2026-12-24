@@ -601,6 +601,9 @@ pub struct MuxConfig {
 }
 
 priv fn has_unsafe_path_chars(s: str) -> bool {
+    if s.ends_with("\\") {
+        return true
+    }
     for i in 0..s.len() {
         let b = s.byte(i)
         if b < 32u8 || b == 34u8 || b == 127u8 {
@@ -627,7 +630,7 @@ pub fn build_ffmpeg_mux_cmdline(config: MuxConfig) -> str {
     } else {
         "-y -f mpegts -- \"${config.output_file}\""
     }
-    "${ff} -loglevel error -i \"${config.video_url}\" -i \"${config.audio_url}\" -c copy ${target}"
+    "${ff} -loglevel error -protocol_whitelist http,https,tcp,tls,crypto -i \"${config.video_url}\" -protocol_whitelist http,https,tcp,tls,crypto -i \"${config.audio_url}\" -c copy ${target}"
 }
 
 priv fn has_crlf(s: str) -> bool {

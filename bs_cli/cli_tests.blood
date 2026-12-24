@@ -199,11 +199,17 @@ test "detect_plugin routes DASH .mpd and build_ffmpeg_mux_cmdline formats separa
         audio_url: "https://a.m3u8",
         output_file: "out.ts",
     })
-    assert mux == "ffmpeg -loglevel error -i \"https://v.m3u8\" -i \"https://a.m3u8\" -c copy -y -f mpegts -- \"out.ts\""
+    assert mux == "ffmpeg -loglevel error -protocol_whitelist http,https,tcp,tls,crypto -i \"https://v.m3u8\" -protocol_whitelist http,https,tcp,tls,crypto -i \"https://a.m3u8\" -c copy -y -f mpegts -- \"out.ts\""
     assert build_ffmpeg_mux_cmdline(MuxConfig {
         ffmpeg: "ffmpeg",
         video_url: "https://v.m3u8\" -i evil",
         audio_url: "https://a.m3u8",
         output_file: "out.ts",
+    }) == ""
+    assert build_ffmpeg_mux_cmdline(MuxConfig {
+        ffmpeg: "ffmpeg",
+        video_url: "https://v.m3u8",
+        audio_url: "https://a.m3u8",
+        output_file: "C:\\bad\\",
     }) == ""
 }
