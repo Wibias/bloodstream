@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.21"
+
+jobs:
+  blood-windows:
+    name: Blood Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Blood toolchain (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:BLOOD_VERSION
+          $archive = "blood-$ver-windows-x86_64.zip"
+          $base = "https://github.com/anomalyco/blood/releases/download/v$ver"
+          $tmp = Join-Path $env:RUNNER_TEMP "blood-dl"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+          Invoke-WebRequest -Uri "$base/$archive" -OutFile (Join-Path $tmp $archive)
+          Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile (Join-Path $tmp "SHA256SUMS.txt")
+
+          $line = (Get-Content (Join-Path $tmp "SHA256SUMS.txt") | Where-Object { $_ -match "\s+\*?$([regex]::Escape($archive))$" } | Select-Object -First 1)
+          if (-not $line) { throw "Archive $archive not found in SHA256SUMS.txt" }
+          $expected = ($line -split "\s+")[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Path (Join-Path $tmp $archive) -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "SHA-256 mismatch for $archive (expected $expected, got $actual)"
+          }
+
+          $dest = Join-Path $env:RUNNER_TEMP "blood-$ver"
+          Expand-Archive -Path (Join-Path $tmp $archive) -DestinationPath $dest -Force
+          $bloodExe = Get-ChildItem -Path $dest -Filter "blood.exe" -Recurse | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found in extracted archive" }
+
+          $bloodExe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $bloodExe.FullName --version
+
+      - name: Check, lint, test, and build bloodstream.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ Build Tools not found" }
+          $vsDevCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
+          $clang = "C:\Program Files\LLVM\bin\clang.exe"
+          if (-not (Test-Path $clang)) { throw "LLVM clang.exe not found at $clang" }
+
+          $cmd = @(
+            "call `"$vsDevCmd`" -arch=amd64 -host_arch=amd64 >nul",
+            "set PATH=C:\Program Files\LLVM\bin;%PATH%",
+            "set BLOOD_CC=$clang",
+            "blood --version",
+            "blood check --all-errors",
+            "blood lint",
+            "blood test",
+            "if not exist target mkdir target",
+            "blood build bs_cli.main -o target\bloodstream.exe",
+            "target\bloodstream.exe --version",
+            "target\bloodstream.exe --help >nul"
+          ) -join " && "
+
+          cmd /c $cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload bloodstream.exe artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bloodstream-windows-x64
+          path: target/bloodstream.exe
+          if-no-files-found: error
+
+  dependency-review:
+    name: Dependency Review
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Run dependency review
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
