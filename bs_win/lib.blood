@@ -33,6 +33,15 @@ pub extern service WinNative {
     fn http_server_accept_stream(listen_handle: i64) -> i64 = "bs_http_server_accept_stream"
     fn http_server_send(client_handle: i64, data: [u8]) -> i32 = "bs_http_server_send"
     fn http_server_close(handle: i64) = "bs_http_server_close"
+    fn http_stream_url(url: [u8], sink_kind: u32, sink_handle: i64) -> i64 = "bs_http_stream_url"
+    fn prefetch_start(url: [u8]) -> i32 = "bs_prefetch_start"
+    fn prefetch_flush(sink_kind: u32, sink_handle: i64) -> i64 = "bs_prefetch_flush"
+    fn aes128_cbc_decrypt(
+        key: [u8],
+        iv: [u8],
+        ciphertext: [u8],
+        mut out_buf: [u8],
+    ) -> i64 = "bs_aes128_cbc_decrypt"
 }
 
 pub service HttpClient {
@@ -52,6 +61,10 @@ pub service StreamIo {
     fn http_accept_stream(listen_handle: i64) -> i64 fails { OsError }
     fn http_send(client_handle: i64, data: [u8]) -> bool
     fn http_close(handle: i64)
+    fn stream_url_to_sink(url: str, sink_kind: u32, sink_handle: i64) -> i64
+    fn prefetch_start(url: str) -> bool
+    fn prefetch_flush(sink_kind: u32, sink_handle: i64) -> i64
+    fn aes128_cbc_decrypt(key: [u8], iv: [u8], ciphertext: [u8], mut out_buf: Vec<u8>) -> i64
 }
 
 pub layer WinHttpClient: HttpClient needs { WinNative } {
@@ -185,5 +198,24 @@ pub layer WinStreamIo: StreamIo needs { WinNative } {
 
     fn http_close(handle: i64) {
         WinNative.http_server_close(handle)
+    }
+
+    fn stream_url_to_sink(url: str, sink_kind: u32, sink_handle: i64) -> i64 {
+        let u = std.bytes.of_str(url)
+        WinNative.http_stream_url(u.view_of(), sink_kind, sink_handle)
+    }
+
+    fn prefetch_start(url: str) -> bool {
+        let u = std.bytes.of_str(url)
+        WinNative.prefetch_start(u.view_of()) != 0i32
+    }
+
+    fn prefetch_flush(sink_kind: u32, sink_handle: i64) -> i64 {
+        WinNative.prefetch_flush(sink_kind, sink_handle)
+    }
+
+    fn aes128_cbc_decrypt(key: [u8], iv: [u8], ciphertext: [u8], mut out_buf: Vec<u8>) -> i64 {
+        let cap = out_buf.len()
+        WinNative.aes128_cbc_decrypt(key, iv, ciphertext, mut out_buf.items.slice_mut(0, cap))
     }
 }

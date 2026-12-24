@@ -1,13 +1,16 @@
 namespace bs_twitch
 
-test "extract_channel handles URLs and bare logins" {
+test "extract_channel and parse_target handle live channels and VOD URLs" {
     assert extract_channel("https://www.twitch.tv/FoRsEn")? == "forsen"
     assert extract_channel("https://twitch.tv/lirik?referrer=raid")? == "lirik"
     assert extract_channel("twitch.tv/caedrel/")? == "caedrel"
     assert extract_channel("papaplatte")? == "papaplatte"
+
+    assert parse_target("https://www.twitch.tv/videos/2345678901?t=01h02m")? == .Vod { id: "2345678901" }
+    assert parse_target("twitch.tv/videos/987654321/")? == .Vod { id: "987654321" }
 }
 
-test "parse_playback_token extracts value and signature from GQL JSON" {
+test "parse_playback_token and VOD token extract value and signature from GQL JSON" {
     let raw = r#"{"data":{"streamPlaybackAccessToken":{"value":"{\"channel\":\"forsen\"}","signature":"deadbeef1234","__typename":"PlaybackAccessToken"}}}"#
     let tok = parse_playback_token(raw)?
     assert tok.signature == "deadbeef1234"
@@ -16,4 +19,10 @@ test "parse_playback_token extracts value and signature from GQL JSON" {
     assert url.starts_with("https://usher.ttvnw.net/api/channel/hls/forsen.m3u8?")
     assert url.contains("fast_bread=true")
     assert url.contains("sig=deadbeef1234")
+
+    let vod_raw = r#"{"data":{"videoPlaybackAccessToken":{"value":"{\"vod_id\":12345}","signature":"cafebabe","__typename":"PlaybackAccessToken"}}}"#
+    let vtok = parse_vod_playback_token(vod_raw)?
+    let vurl = build_vod_usher_url("12345", vtok)
+    assert vurl.starts_with("https://usher.ttvnw.net/vod/12345.m3u8?")
+    assert vurl.contains("nauthsig=cafebabe")
 }

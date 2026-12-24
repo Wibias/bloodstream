@@ -1,6 +1,6 @@
 namespace bs_cli
 
-test "parse_args supports Rillmux fast-start external-http flags verbatim" {
+test "parse_args supports Rillmux fast-start external-http, threads, and retry flags" {
     let args: Vec<str> = [
         "--config",
         "C:\\Users\\ws\\AppData\\Local\\Temp\\auth.cfg",
@@ -8,6 +8,10 @@ test "parse_args supports Rillmux fast-start external-http flags verbatim" {
         "--twitch-disable-ads",
         "--webbrowser",
         "no",
+        "--retry-streams",
+        "10",
+        "--retry-max",
+        "5",
         "--stream-segment-threads",
         "3",
         "--hls-segment-stream-data",
@@ -24,6 +28,9 @@ test "parse_args supports Rillmux fast-start external-http flags verbatim" {
     let opts = parse_args(args.view_of())
     assert opts.low_latency
     assert opts.skip_ads
+    assert opts.segment_threads == 3
+    assert opts.retry_streams_secs == 10u32
+    assert opts.retry_max == 5
     assert opts.mode == .ExternalHttp
     assert opts.http_interface == "127.0.0.1"
     assert opts.http_port == 54321u32
@@ -58,6 +65,7 @@ test "extract_oauth_from_config parses Streamlink twitch-api-header" {
 
 test "detect_plugin routes Twitch, Kick, YouTube, and generic HLS URLs" {
     assert detect_plugin("https://twitch.tv/forsen", .Auto) == .Twitch
+    assert detect_plugin("https://www.twitch.tv/videos/123456789", .Auto) == .Twitch
     assert detect_plugin("forsen", .Auto) == .Twitch
     assert detect_plugin("https://kick.com/xqc", .Auto) == .Kick
     assert detect_plugin("https://www.youtube.com/watch?v=jfKfPfyJRdk", .Auto) == .YouTube
