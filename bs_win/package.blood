@@ -1,6 +1,6 @@
 Package {
     name: "bs_win"
-    version: "0.2.0"
+    version: "0.3.0"
     ffi: .Some {
         value: Ffi {
             symbols: ["bs_*"]
