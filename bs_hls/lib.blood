@@ -24,8 +24,13 @@ pub struct MediaSegment {
     // AES-128 key URI (empty = unencrypted) and explicit IV hex (empty = derive from seq)
     pub key_uri: str,
     pub key_iv: str,
-    // fMP4/CMAF initialization segment URI from `#EXT-X-MAP` (empty for MPEG-TS)
+    // fMP4/CMAF initialization segment URI and optional BYTERANGE from `#EXT-X-MAP` (empty for MPEG-TS)
     pub map_uri: str,
+    pub map_byte_range_len: u64,
+    pub map_byte_range_offset: u64,
+    // `#EXT-X-BYTERANGE` length in bytes (0 = full resource) and inclusive start offset
+    pub byte_range_len: u64,
+    pub byte_range_offset: u64,
 }
 
 @derive(Eq, Show)
@@ -42,6 +47,7 @@ pub struct MediaPlaylist {
 pub enum HlsError {
     NotM3u8,
     EmptyPlaylist,
+    InvalidByteRange,
 }
 
 @derive(Copy, Eq, Show)
@@ -86,6 +92,35 @@ pub fn segment_iv(iv_hex: str, seq: u64) -> Vec<u8> {
         out.push(((seq >> shift) & 255u64).to_u8())
     }
     out
+}
+
+priv fn parse_byte_range_spec(raw: str) -> (u64, Option<u64>) fails { HlsError } {
+    let spec = raw.trim()
+    let at_pos = spec.find("@") catch { NotFound { .. } => spec.len() }
+    let br_len = std.num.parse_u64(spec[0..at_pos].trim()) catch {
+        std.Malformed { .. } => fail .InvalidByteRange
+        std.Overflow { .. } => fail .InvalidByteRange
+    }
+    if br_len == 0u64 {
+        fail .InvalidByteRange
+    }
+    if at_pos < spec.len() {
+        let br_off = std.num.parse_u64(spec[(at_pos + 1)..spec.len()].trim()) catch {
+            std.Malformed { .. } => fail .InvalidByteRange
+            std.Overflow { .. } => fail .InvalidByteRange
+        }
+        return (br_len, .Some(br_off))
+    }
+    (br_len, .None)
+}
+
+/// Formats an HTTP `Range:` header for an `#EXT-X-BYTERANGE` segment (empty when `length == 0`).
+pub fn format_byte_range_header(length: u64, offset: u64) -> str {
+    if length == 0u64 {
+        return ""
+    }
+    let end = offset + length - 1u64
+    "Range: bytes=${offset}-${end}\r\n"
 }
 
 priv fn hex_digit(n: u8) -> u8 {
@@ -422,6 +457,14 @@ pub fn parse_media_playlist(text: str) -> MediaPlaylist fails { HlsError } {
     let key_uri = ""
     let key_iv = ""
     let map_uri = ""
+    let map_br_len: u64 = 0
+    let map_br_off: u64 = 0
+    let pending_br_len: u64 = 0
+    let pending_br_off: u64 = 0
+    let pending_br_has_off = false
+    let prev_seg_uri = ""
+    let prev_seg_had_br = false
+    let prev_seg_next_off: u64 = 0
 
     let segments: Vec<MediaSegment> = []
 
@@ -454,9 +497,29 @@ pub fn parse_media_playlist(text: str) -> MediaPlaylist fails { HlsError } {
             }
         } else if line.starts_with("#EXT-X-ENDLIST") {
             is_endlist = true
+        } else if line.starts_with("#EXT-X-BYTERANGE:") {
+            let (br_len, br_off_opt) = parse_byte_range_spec(line[17..line.len()])?
+            pending_br_len = br_len
+            match br_off_opt {
+                .Some(br_off) => {
+                    pending_br_off = br_off
+                    pending_br_has_off = true
+                }
+                .None => {
+                    pending_br_off = 0u64
+                    pending_br_has_off = false
+                }
+            }
         } else if line.starts_with("#EXT-X-MAP:") {
             let attrs = line[11..line.len()]
             map_uri = find_attr(attrs, "URI") ?? ""
+            map_br_len = 0u64
+            map_br_off = 0u64
+            if find_attr(attrs, "BYTERANGE") is .Some(raw_br) {
+                let (parsed_len, parsed_off_opt) = parse_byte_range_spec(raw_br)?
+                map_br_len = parsed_len
+                map_br_off = parsed_off_opt ?? 0u64
+            }
         } else if line.starts_with("#EXT-X-KEY:") {
             let attrs = line[11..line.len()]
             let method = std.text.ascii_upper_str(find_attr(attrs, "METHOD") ?? "NONE")
@@ -497,6 +560,10 @@ pub fn parse_media_playlist(text: str) -> MediaPlaylist fails { HlsError } {
                     key_uri: key_uri.clone(),
                     key_iv: key_iv.clone(),
                     map_uri: map_uri.clone(),
+                    map_byte_range_len: map_br_len,
+                    map_byte_range_offset: map_br_off,
+                    byte_range_len: 0u64,
+                    byte_range_offset: 0u64,
                 })
                 next_seq += 1
             }
@@ -521,6 +588,19 @@ pub fn parse_media_playlist(text: str) -> MediaPlaylist fails { HlsError } {
             if ad {
                 has_ad_break = true
             }
+            let seg_br_len = pending_br_len
+            let seg_br_off = if seg_br_len > 0u64 {
+                if pending_br_has_off {
+                    pending_br_off
+                } else {
+                    if !prev_seg_had_br || prev_seg_uri != line {
+                        fail .InvalidByteRange
+                    }
+                    prev_seg_next_off
+                }
+            } else {
+                0u64
+            }
             segments.push(MediaSegment {
                 seq: next_seq,
                 duration_ms: pending_dur_ms,
@@ -530,10 +610,25 @@ pub fn parse_media_playlist(text: str) -> MediaPlaylist fails { HlsError } {
                 key_uri: key_uri.clone(),
                 key_iv: key_iv.clone(),
                 map_uri: map_uri.clone(),
+                map_byte_range_len: map_br_len,
+                map_byte_range_offset: map_br_off,
+                byte_range_len: seg_br_len,
+                byte_range_offset: seg_br_off,
             })
+            prev_seg_uri = line.clone()
+            if seg_br_len > 0u64 {
+                prev_seg_had_br = true
+                prev_seg_next_off = seg_br_off + seg_br_len
+            } else {
+                prev_seg_had_br = false
+                prev_seg_next_off = 0u64
+            }
             next_seq += 1
             has_extinf = false
             pending_extinf_ad = false
+            pending_br_len = 0u64
+            pending_br_off = 0u64
+            pending_br_has_off = false
         }
     }
 
@@ -572,6 +667,10 @@ pub fn filter_live_segments(
             key_uri: seg.key_uri.clone(),
             key_iv: seg.key_iv.clone(),
             map_uri: seg.map_uri.clone(),
+            map_byte_range_len: seg.map_byte_range_len,
+            map_byte_range_offset: seg.map_byte_range_offset,
+            byte_range_len: seg.byte_range_len,
+            byte_range_offset: seg.byte_range_offset,
         })
     }
     out

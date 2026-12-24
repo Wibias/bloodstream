@@ -29,21 +29,45 @@ static wchar_t *utf8_to_wide(const uint8_t *src, size_t len) {
 
 // Persistent WinHTTP session for connection pooling & TLS session reuse.
 static HINTERNET g_session = NULL;
+static wchar_t *g_proxy = NULL;
+static wchar_t *g_extra_headers = NULL;
+static int g_timeout_ms = 20000;
 
 static HINTERNET get_session(void) {
     if (!g_session) {
+        DWORD access = g_proxy ? WINHTTP_ACCESS_TYPE_NAMED_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+        LPCWSTR proxy = g_proxy ? g_proxy : WINHTTP_NO_PROXY_NAME;
         g_session = WinHttpOpen(
             L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Bloodstream/0.1",
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            WINHTTP_NO_PROXY_NAME,
+            access,
+            proxy,
             WINHTTP_NO_PROXY_BYPASS,
             0
         );
         if (g_session) {
-            WinHttpSetTimeouts(g_session, 10000, 10000, 10000, 20000);
+            int t = g_timeout_ms > 0 ? g_timeout_ms : 20000;
+            WinHttpSetTimeouts(g_session, t, t, t, t);
         }
     }
     return g_session;
+}
+
+void bs_http_configure(
+    const uint8_t *proxy, size_t proxy_len,
+    const uint8_t *extra_headers, size_t extra_headers_len,
+    uint32_t timeout_ms
+) {
+    if (g_session) {
+        WinHttpCloseHandle(g_session);
+        g_session = NULL;
+    }
+    free(g_proxy);
+    g_proxy = (proxy && proxy_len > 0) ? utf8_to_wide(proxy, proxy_len) : NULL;
+    free(g_extra_headers);
+    g_extra_headers = (extra_headers && extra_headers_len > 0) ? utf8_to_wide(extra_headers, extra_headers_len) : NULL;
+    if (timeout_ms > 0) {
+        g_timeout_ms = (int)timeout_ms;
+    }
 }
 
 int64_t bs_http_request(
@@ -115,6 +139,10 @@ int64_t bs_http_request(
 
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+    if (g_extra_headers) {
+        WinHttpAddRequestHeaders(hRequest, g_extra_headers, (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD);
+    }
 
     LPCWSTR hdr_ptr = wheaders ? wheaders : WINHTTP_NO_ADDITIONAL_HEADERS;
     DWORD hdr_len = wheaders ? (DWORD)-1L : 0;
@@ -378,10 +406,12 @@ void bs_http_server_close(int64_t handle) {
 
 // sink_kind: 0 = stdout_bin, 1 = player stdin pipe, 2 = loopback HTTP socket, 3 = output file handle.
 // record_handle: optional secondary file handle (>0) that receives a mirrored copy of every chunk.
-// Returns: >0 bytes streamed, 0 on non-200 HTTP, -1 on sink disconnected, -2 on network error.
+// Returns: >0 bytes streamed, 0 on unexpected HTTP status (206 required for ranges, 200 otherwise),
+// -1 on primary sink disconnected, -2 on pre-body network error, -3 on mid-body read error, -4 on recording write failure.
 
 int64_t bs_http_stream_url(
     const uint8_t *url, size_t url_len,
+    const uint8_t *range_hdr, size_t range_hdr_len,
     uint32_t sink_kind,
     int64_t sink_handle,
     int64_t record_handle
@@ -423,11 +453,19 @@ int64_t bs_http_stream_url(
 
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+    if (g_extra_headers) {
+        WinHttpAddRequestHeaders(hRequest, g_extra_headers, (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD);
+    }
+    wchar_t *wrange = (range_hdr && range_hdr_len > 0) ? utf8_to_wide(range_hdr, range_hdr_len) : NULL;
 
     int64_t result = -2;
-    if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+    LPCWSTR rh_ptr = wrange ? wrange : WINHTTP_NO_ADDITIONAL_HEADERS;
+    DWORD rh_len = wrange ? (DWORD)-1L : 0;
+    if (!WinHttpSendRequest(hRequest, rh_ptr, rh_len, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+        free(wrange);
         goto cleanup;
     }
+    free(wrange);
     if (!WinHttpReceiveResponse(hRequest, NULL)) {
         goto cleanup;
     }
@@ -442,7 +480,8 @@ int64_t bs_http_stream_url(
     )) {
         goto cleanup;
     }
-    if (status != 200) {
+    int has_range = (range_hdr && range_hdr_len > 0);
+    if (has_range ? (status != 206) : (status != 200)) {
         result = 0;
         goto cleanup;
     }
@@ -452,7 +491,7 @@ int64_t bs_http_stream_url(
     for (;;) {
         DWORD read_now = 0;
         if (!WinHttpReadData(hRequest, chunk, sizeof(chunk), &read_now)) {
-            result = -2;
+            result = (total > 0) ? -3 : -2;
             goto cleanup;
         }
         if (read_now == 0) break;
@@ -470,7 +509,7 @@ int64_t bs_http_stream_url(
         }
         if (record_handle > 0) {
             if (!bs_pipe_write(record_handle, chunk, (size_t)read_now)) {
-                result = -1;
+                result = -4;
                 goto cleanup;
             }
         }
@@ -548,10 +587,15 @@ int64_t bs_prefetch_flush(uint32_t sink_kind, int64_t sink_handle, int64_t recor
     } else {
         ok = bs_http_server_send(sink_handle, g_prefetch.buf, (size_t)g_prefetch.bytes);
     }
-    if (ok && record_handle > 0) {
-        ok = bs_pipe_write(record_handle, g_prefetch.buf, (size_t)g_prefetch.bytes);
+    if (!ok) {
+        return -1;
     }
-    return ok ? g_prefetch.bytes : -1;
+    if (record_handle > 0) {
+        if (!bs_pipe_write(record_handle, g_prefetch.buf, (size_t)g_prefetch.bytes)) {
+            return -4;
+        }
+    }
+    return g_prefetch.bytes;
 }
 
 int64_t bs_aes128_cbc_decrypt(
@@ -620,4 +664,54 @@ int64_t bs_file_open_write(const uint8_t *path, size_t path_len, int32_t overwri
         return -(int64_t)err;
     }
     return (int64_t)(uintptr_t)h;
+}
+
+int32_t bs_spawn_wait(const uint8_t *cmd, size_t cmd_len) {
+    wchar_t *wcmd = utf8_to_wide(cmd, cmd_len);
+    if (!wcmd) return -1;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    DWORD err = ok ? 0 : GetLastError();
+    free(wcmd);
+    if (!ok) return -(int32_t)err;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int32_t)code;
+}
+
+int64_t bs_http_server_accept_keep_listening(int64_t listen_handle) {
+    if (listen_handle <= 0) return -1;
+    SOCKET ls = (SOCKET)(uintptr_t)listen_handle;
+    SOCKET cs = accept(ls, NULL, NULL);
+    if (cs == INVALID_SOCKET) return -(int64_t)WSAGetLastError();
+
+    char req_buf[4096];
+    int total = 0;
+    while (total < (int)sizeof(req_buf) - 1) {
+        int n = recv(cs, req_buf + total, (int)sizeof(req_buf) - 1 - total, 0);
+        if (n <= 0) break;
+        total += n;
+        req_buf[total] = '\0';
+        if (strstr(req_buf, "\r\n\r\n") != NULL) break;
+    }
+
+    const char *hdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: video/mp2t\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Connection: close\r\n\r\n";
+    int hdr_len = (int)strlen(hdr);
+    if (send(cs, hdr, hdr_len, 0) <= 0) {
+        int err = WSAGetLastError();
+        closesocket(cs);
+        return -(int64_t)err;
+    }
+    return (int64_t)(uintptr_t)cs;
 }

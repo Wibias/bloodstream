@@ -58,11 +58,31 @@ test "parse_media_playlist detects ENDLIST VODs and AES-128 keys" {
     let spl = parse_media_playlist(sample)?
     assert spl.has_unsupported_encryption
 
-    let fmp4 = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init_1440p.mp4\"\n#EXTINF:2.0,live\nseg0.m4s\n#EXTINF:2.0,live\nseg1.m4s\n"
+    let fmp4 = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init_1440p.mp4\",BYTERANGE=\"720@0\"\n#EXTINF:2.0,live\nseg0.m4s\n#EXTINF:2.0,live\nseg1.m4s\n"
     let fpl = parse_media_playlist(fmp4)?
     assert fpl.segments.len() == 2
     assert fpl.segments[0].map_uri == "init_1440p.mp4"
+    assert fpl.segments[0].map_byte_range_len == 720
+    assert fpl.segments[0].map_byte_range_offset == 0
+    assert format_byte_range_header(fpl.segments[0].map_byte_range_len, fpl.segments[0].map_byte_range_offset) == "Range: bytes=0-719\r\n"
     assert fpl.segments[1].map_uri == "init_1440p.mp4"
+    assert fpl.segments[1].map_byte_range_len == 720
+
+    let br = "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:1024@512\nvod.ts\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:2048\nvod.ts\n#EXT-X-ENDLIST\n"
+    let bpl = parse_media_playlist(br)?
+    assert bpl.segments.len() == 2
+    assert bpl.segments[0].byte_range_len == 1024
+    assert bpl.segments[0].byte_range_offset == 512
+    assert format_byte_range_header(bpl.segments[0].byte_range_len, bpl.segments[0].byte_range_offset) == "Range: bytes=512-1535\r\n"
+    assert bpl.segments[1].byte_range_len == 2048
+    assert bpl.segments[1].byte_range_offset == 1536
+    assert format_byte_range_header(bpl.segments[1].byte_range_len, bpl.segments[1].byte_range_offset) == "Range: bytes=1536-3583\r\n"
+
+    // RFC 8216 4.3.2.2: implicit BYTERANGE without preceding ranged segment of the same URI must fail
+    let bad_first = "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:1024\nvod.ts\n"
+    assert (try parse_media_playlist(bad_first)).is_err()
+    let bad_diff_uri = "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:1024@512\na.ts\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:2048\nb.ts\n"
+    assert (try parse_media_playlist(bad_diff_uri)).is_err()
 }
 
 test "select_variant walks Streamlink comma fallback lists" {

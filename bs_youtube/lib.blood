@@ -139,6 +139,7 @@ pub fn fetch_variants(input: str) -> Vec<bs_hls.StreamVariant> needs { bs_win.Ht
     let raw = bs_hls.parse_master_playlist(m3u8_resp.body) catch {
         bs_hls.HlsError.NotM3u8 => fail .BadPlaylist
         bs_hls.HlsError.EmptyPlaylist => fail .NotLiveOrNoHls
+        bs_hls.HlsError.InvalidByteRange => fail .BadPlaylist
     }
     let resolved: Vec<bs_hls.StreamVariant> = []
     for i in 0..raw.len() {

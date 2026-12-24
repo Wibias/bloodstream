@@ -196,5 +196,6 @@ pub fn fetch_variants(
     bs_hls.parse_master_playlist(resp.body) catch {
         bs_hls.HlsError.NotM3u8 => fail .BadResponse
         bs_hls.HlsError.EmptyPlaylist => fail .StreamOffline
+        bs_hls.HlsError.InvalidByteRange => fail .BadResponse
     }
 }

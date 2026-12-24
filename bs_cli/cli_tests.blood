@@ -142,3 +142,46 @@ test "apply_config_text loads defaults without overriding explicit CLI values" {
     assert opts.segment_attempts == 4
     assert opts.oauth_token == "cfg_tok"
 }
+
+test "parse_args handles HTTP proxy/headers/cookies/timeout, passthrough, continuous-http, and retry-open" {
+    let args: Vec<str> = [
+        "--http-proxy=http://127.0.0.1:8888",
+        "--http-header=X-Test=123",
+        "--http-cookie=session=abc",
+        "--http-cookie=lang=de",
+        "--http-timeout=30",
+        "--retry-open=3",
+        "--player-passthrough=hls",
+        "https://cdn.example.com/live/master.m3u8",
+        "best",
+    ]
+    let opts = parse_args(args.view_of())
+    assert opts.http_proxy == "http://127.0.0.1:8888"
+    assert opts.http_timeout_secs == 30u32
+    assert opts.retry_open == 3
+    assert opts.mode == .Passthrough
+    let hdr = format_extra_http_headers(opts.http_headers.view_of(), opts.http_cookies.view_of())
+    assert hdr == "X-Test: 123\r\nCookie: session=abc; lang=de\r\n"
+    let cmd = build_passthrough_cmdline("mpv", "--hwdec=auto", "https://edge/1080.m3u8")
+    assert cmd == "mpv --hwdec=auto -- \"https://edge/1080.m3u8\""
+
+    assert build_passthrough_cmdline("mpv", "", "https://x/a.m3u8\" --script=\\\\attacker\\share\\evil.lua \"") == ""
+    assert build_passthrough_cmdline("mpv", "", "https://x/a.m3u8 --script=evil.lua") == ""
+    assert build_passthrough_cmdline("mpv", "", "https://x/a\\b.m3u8") == ""
+    assert build_passthrough_cmdline("mpv", "", "--script=evil.lua") == ""
+    assert build_passthrough_cmdline("mpv", "", "file:///C:/evil.lua") == ""
+
+    let bad_hdrs: Vec<str> = ["X-Ok=1", "X-Bad=1\r\nX-Injected: yes"]
+    let bad_cookies: Vec<str> = ["a=1", "b=2\nX-Evil: 1"]
+    assert format_extra_http_headers(bad_hdrs.view_of(), bad_cookies.view_of()) == "X-Ok: 1\r\nCookie: a=1\r\n"
+
+    let mixed_hdrs: Vec<str> = ["Authorization: Bearer abc==", "Authorization=Bearer def=="]
+    let empty_cookies: Vec<str> = []
+    assert format_extra_http_headers(mixed_hdrs.view_of(), empty_cookies.view_of()) == "Authorization: Bearer abc==\r\nAuthorization: Bearer def==\r\n"
+
+    let rec_pt_args: Vec<str> = ["--player-passthrough=hls", "--record=out.ts", "https://cdn.example.com/a.m3u8"]
+    assert validate_mode_options(parse_args(rec_pt_args.view_of())).is_some()
+    let out_pt_args: Vec<str> = ["-o", "out.ts", "--player-passthrough=hls", "https://cdn.example.com/a.m3u8"]
+    assert validate_mode_options(parse_args(out_pt_args.view_of())).is_some()
+    assert validate_mode_options(opts).is_none()
+}
