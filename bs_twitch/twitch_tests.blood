@@ -15,9 +15,10 @@ test "parse_playback_token and VOD token extract value and signature from GQL JS
     let tok = parse_playback_token(raw)?
     assert tok.signature == "deadbeef1234"
     assert tok.value.contains("forsen")
-    let url = build_usher_url("forsen", tok, true)
+    let url = build_usher_url("forsen", tok, true, "h264,h265,av1")
     assert url.starts_with("https://usher.ttvnw.net/api/channel/hls/forsen.m3u8?")
     assert url.contains("fast_bread=true")
+    assert url.contains("supported_codecs=h264%2Ch265%2Cav1")
     assert url.contains("sig=deadbeef1234")
 
     let vod_raw = r#"{"data":{"videoPlaybackAccessToken":{"value":"{\"vod_id\":12345}","signature":"cafebabe","__typename":"PlaybackAccessToken"}}}"#

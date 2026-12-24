@@ -105,3 +105,40 @@ test "parse_args handles -o/--output, -f/--force, and -Q/--quiet recording flags
     assert opts.url_or_channel == "https://twitch.tv/bobross"
     assert opts.quality == "best"
 }
+
+test "parse_args handles --record, --json, codecs, api-header, retries, offset, and duration" {
+    let args: Vec<str> = [
+        "-r",
+        "mirror.ts",
+        "-f",
+        "--json",
+        "--twitch-supported-codecs=h264,h265,av1",
+        "--twitch-api-header=Authorization=OAuth tok999",
+        "--hls-segment-attempts=5",
+        "--hls-start-offset=01:30",
+        "--hls-duration=00:05:10",
+        "https://twitch.tv/bobross",
+        "best",
+    ]
+    let opts = parse_args(args.view_of())
+    assert opts.mode == .Player
+    assert opts.record_path == "mirror.ts"
+    assert opts.force_overwrite
+    assert opts.json_output
+    assert opts.supported_codecs == "h264,h265,av1"
+    assert opts.oauth_token == "tok999"
+    assert opts.segment_attempts == 5
+    assert opts.start_offset_secs == 90
+    assert opts.duration_secs == 310
+}
+
+test "apply_config_text loads defaults without overriding explicit CLI values" {
+    let opts = default_options()
+    let cfg = "# bloodstream defaults\ntwitch-low-latency\ntwitch-supported-codecs=h264,av1\nhls-live-edge=3\nhls-segment-attempts=4\ntwitch-api-header=Authorization=OAuth cfg_tok\n"
+    apply_config_text(mut opts, cfg)
+    assert opts.low_latency
+    assert opts.supported_codecs == "h264,av1"
+    assert opts.hls_live_edge == 3
+    assert opts.segment_attempts == 4
+    assert opts.oauth_token == "cfg_tok"
+}

@@ -1,7 +1,5 @@
 namespace bs_cli
 
-// Bloodstream — lightweight native Blood replacement for Streamlink (Windows x64).
-
 @derive(Copy, Eq, Show)
 pub enum OutputMode {
     Player,
@@ -21,6 +19,33 @@ pub enum PluginKind {
     GenericHls,
 }
 
+@derive(std.Json, Eq, Show)
+pub struct JsonStreamEntry {
+    pub name: str,
+    pub bandwidth: u64,
+    pub width: u64,
+    pub height: u64,
+    pub fps_millis: u64,
+    pub is_audio_only: bool,
+    pub url: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JsonListResponse {
+    pub plugin: str,
+    pub target: str,
+    pub streams: Vec<JsonStreamEntry>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct JsonUrlResponse {
+    pub plugin: str,
+    pub target: str,
+    pub selected: str,
+    pub bandwidth: u64,
+    pub url: str,
+}
+
 @derive(Eq, Show)
 pub struct CliOptions {
     pub url_or_channel: str,
@@ -36,12 +61,18 @@ pub struct CliOptions {
     pub skip_ads: bool,
     pub hls_live_edge: u64,
     pub segment_threads: u64,
+    pub segment_attempts: u64,
+    pub start_offset_secs: u64,
+    pub duration_secs: u64,
     pub retry_streams_secs: u32,
     pub retry_max: u64,
     pub oauth_token: str,
+    pub supported_codecs: str,
     pub output_path: str,
+    pub record_path: str,
     pub force_overwrite: bool,
     pub quiet: bool,
+    pub json_output: bool,
     pub max_segments: u64,
     pub show_help: bool,
     pub show_version: bool,
@@ -62,16 +93,45 @@ pub fn default_options() -> CliOptions {
         skip_ads: true,
         hls_live_edge: 2u64,
         segment_threads: 1u64,
+        segment_attempts: 3u64,
+        start_offset_secs: 0u64,
+        duration_secs: 0u64,
         retry_streams_secs: 0u32,
         retry_max: 0u64,
         oauth_token: "",
+        supported_codecs: "",
         output_path: "",
+        record_path: "",
         force_overwrite: false,
         quiet: false,
+        json_output: false,
         max_segments: 0,
         show_help: false,
         show_version: false,
     }
+}
+
+pub fn parse_duration_secs(raw: str) -> u64 {
+    let s = raw.trim()
+    if s.is_empty() {
+        return 0u64
+    }
+    let parts = s.split(":")
+    if parts.len() == 1 {
+        return std.num.parse_u64(parts[0].trim()) catch {
+            std.Malformed { .. } => 0u64
+            std.Overflow { .. } => 0u64
+        }
+    }
+    let total: u64 = 0u64
+    for i in 0..parts.len() {
+        let v = std.num.parse_u64(parts[i].trim()) catch {
+            std.Malformed { .. } => return 0u64
+            std.Overflow { .. } => return 0u64
+        }
+        total = total * 60u64 + v
+    }
+    total
 }
 
 pub fn detect_plugin(input: str, override_kind: PluginKind) -> PluginKind {
@@ -118,7 +178,6 @@ priv fn flag_takes_value(flag: str) -> bool {
         || flag == "--loglevel"
         || flag == "-l"
         || flag == "--player-external-http-continuous"
-        || flag == "--twitch-api-header"
         || flag == "--hls-playlist-reload-attempts"
 }
 
@@ -138,6 +197,43 @@ pub fn extract_oauth_from_config(content: str) -> str {
         }
     }
     ""
+}
+
+pub fn apply_config_text(mut options: CliOptions, content: str) {
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if options.oauth_token.is_empty() && line.contains("Authorization=OAuth ") {
+            let idx = line.find("Authorization=OAuth ") catch { NotFound { .. } => continue }
+            let tok = line[(idx + 20)..line.len()].trim()
+            if !tok.is_empty() {
+                options.oauth_token = tok.clone()
+            }
+        } else if line == "twitch-low-latency" || line == "--twitch-low-latency" {
+            options.low_latency = true
+        } else if line.starts_with("twitch-supported-codecs=") && options.supported_codecs.is_empty() {
+            options.supported_codecs = line[24..line.len()].trim().clone()
+        } else if line.starts_with("hls-live-edge=") && options.hls_live_edge == 2u64 {
+            let v = std.num.parse_u64(line[14..line.len()].trim()) catch {
+                std.Malformed { .. } => 2u64
+                std.Overflow { .. } => 2u64
+            }
+            if v > 0 {
+                options.hls_live_edge = v
+            }
+        } else if line.starts_with("hls-segment-attempts=") && options.segment_attempts == 3u64 {
+            let v = std.num.parse_u64(line[21..line.len()].trim()) catch {
+                std.Malformed { .. } => 3u64
+                std.Overflow { .. } => 3u64
+            }
+            if v > 0 {
+                options.segment_attempts = v
+            }
+        }
+    }
 }
 
 pub fn parse_args(args: [str]) -> CliOptions {
@@ -175,11 +271,24 @@ pub fn parse_args(args: [str]) -> CliOptions {
             } else {
                 i += 1
             }
+        } else if a == "--record" || a == "-r" {
+            if has_inline {
+                opts.record_path = inline_val.clone()
+                i += 1
+            } else if i + 1 < args.len() {
+                opts.record_path = args[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
         } else if a == "--force" || a == "-f" {
             opts.force_overwrite = true
             i += 1
         } else if a == "--quiet" || a == "-Q" {
             opts.quiet = true
+            i += 1
+        } else if a == "--json" || a == "-j" {
+            opts.json_output = true
             i += 1
         } else if a == "--player-external-http" {
             opts.mode = .ExternalHttp
@@ -199,6 +308,23 @@ pub fn parse_args(args: [str]) -> CliOptions {
         } else if a == "--allow-ads" {
             opts.skip_ads = false
             i += 1
+        } else if a == "--twitch-supported-codecs" {
+            if has_inline {
+                opts.supported_codecs = inline_val.clone()
+                i += 1
+            } else if i + 1 < args.len() {
+                opts.supported_codecs = args[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if a == "--twitch-api-header" {
+            let v = if has_inline { inline_val } else if i + 1 < args.len() { args[i + 1] } else { "" }
+            let tok = extract_oauth_from_config(v)
+            if !tok.is_empty() {
+                opts.oauth_token = tok
+            }
+            i += if has_inline || i + 1 >= args.len() { 1 } else { 2 }
         } else if a == "--player-external-http-interface" {
             if has_inline {
                 opts.http_interface = inline_val.clone()
@@ -225,6 +351,24 @@ pub fn parse_args(args: [str]) -> CliOptions {
             if parsed > 0 {
                 opts.hls_live_edge = parsed
             }
+            i += if has_inline || i + 1 >= args.len() { 1 } else { 2 }
+        } else if a == "--hls-segment-attempts" {
+            let v = if has_inline { inline_val } else if i + 1 < args.len() { args[i + 1] } else { "" }
+            let parsed = std.num.parse_u64(v) catch {
+                std.Malformed { .. } => 3u64
+                std.Overflow { .. } => 3u64
+            }
+            if parsed > 0 {
+                opts.segment_attempts = parsed
+            }
+            i += if has_inline || i + 1 >= args.len() { 1 } else { 2 }
+        } else if a == "--hls-start-offset" {
+            let v = if has_inline { inline_val } else if i + 1 < args.len() { args[i + 1] } else { "" }
+            opts.start_offset_secs = parse_duration_secs(v)
+            i += if has_inline || i + 1 >= args.len() { 1 } else { 2 }
+        } else if a == "--hls-duration" {
+            let v = if has_inline { inline_val } else if i + 1 < args.len() { args[i + 1] } else { "" }
+            opts.duration_secs = parse_duration_secs(v)
             i += if has_inline || i + 1 >= args.len() { 1 } else { 2 }
         } else if a == "--stream-segment-threads" {
             let v = if has_inline { inline_val } else if i + 1 < args.len() { args[i + 1] } else { "" }
@@ -349,24 +493,31 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_line("  -V, --version                     Print version and exit")?
     print_line("  -p, --player <PATH>               Player executable (default: mpv)")?
     print_line("  -a, --player-args <ARGS>          Arguments forwarded to player before '-'")?
-    print_line("  -O, --stdout                      Stream raw MPEG-TS bytes to stdout")?
-    print_line("  -o, --output <FILE>               Record raw MPEG-TS stream to a file")?
-    print_line("  -f, --force                       Overwrite existing file when using --output")?
+    print_line("  -O, --stdout                      Stream raw MPEG-TS/fMP4 bytes to stdout")?
+    print_line("  -o, --output <FILE>               Record stream directly to a file")?
+    print_line("  -r, --record <FILE>               Record to a file while also playing")?
+    print_line("  -f, --force                       Overwrite existing file for --output/--record")?
     print_line("  -Q, --quiet                       Suppress informational log lines")?
-    print_line("  --player-external-http            Serve MPEG-TS over local HTTP (Rillmux fast-start)")?
+    print_line("  -j, --json                        Emit structured JSON for --list-streams/--stream-url")?
+    print_line("  --player-external-http            Serve stream over local HTTP (Rillmux fast-start)")?
     print_line("  --player-external-http-interface  Bind address (default: 127.0.0.1)")?
     print_line("  --player-external-http-port <P>   Bind port (default: 8080)")?
     print_line("  --stream-url                      Print resolved HLS variant playlist URL")?
     print_line("  --list-streams                    List available qualities for the stream")?
     print_line("  --plugin <NAME>                   Force plugin: twitch | kick | youtube | hls")?
     print_line("  --twitch-low-latency              Enable fast_bread & Twitch prefetch segments")?
+    print_line("  --twitch-supported-codecs <LIST>  Request codecs (e.g. h264,h265,av1)")?
+    print_line("  --twitch-api-header <KEY=VAL>     Pass Twitch API header (e.g. Authorization=OAuth ...)")?
     print_line("  --twitch-disable-ads              Skip Twitch stitched ads (default: on)")?
     print_line("  --allow-ads                       Do not filter Twitch stitched ads")?
     print_line("  --hls-live-edge <N>               Segments from live edge (default: 2)")?
+    print_line("  --hls-segment-attempts <N>        Retries per failed segment (default: 3)")?
+    print_line("  --hls-start-offset <TIME>         Skip initial VOD duration (sec or HH:MM:SS)")?
+    print_line("  --hls-duration <TIME>             Stop cleanly after duration (sec or HH:MM:SS)")?
     print_line("  --stream-segment-threads <N>      Enable parallel lookahead prefetch when > 1")?
     print_line("  --retry-streams <SEC>             Retry offline channel every SEC seconds")?
     print_line("  --retry-max <N>                   Max retry attempts (0 = unlimited)")?
-    print_line("  --config <FILE>                   Read Streamlink config (extracts OAuth header)")?
+    print_line("  --config <FILE>                   Read config file (default: %APPDATA%\\bloodstream\\config)")?
     print_line("  --oauth <TOKEN>                   Optional Twitch OAuth token")?
     print_line("  --max-segments <N>                Stop cleanly after streaming N segments")?
 }
@@ -377,14 +528,45 @@ priv fn log_info(quiet: bool, msg: str) needs { bs_win.StreamIo } {
     }
 }
 
-priv fn write_to_sink(sink_kind: u32, sink_handle: i64, data: [u8]) -> bool needs { bs_win.StreamIo } {
-    if sink_kind == 0u32 {
+priv fn write_to_sink(
+    sink_kind: u32,
+    sink_handle: i64,
+    record_handle: i64,
+    data: [u8],
+) -> bool needs { bs_win.StreamIo } {
+    let ok = if sink_kind == 0u32 {
         bs_win.StreamIo.write_stdout_bin(data)
     } else if sink_kind == 1u32 || sink_kind == 3u32 {
         bs_win.StreamIo.write_player(sink_handle, data)
     } else {
         bs_win.StreamIo.http_send(sink_handle, data)
     }
+    if ok && record_handle > 0i64 {
+        return bs_win.StreamIo.write_player(record_handle, data)
+    }
+    ok
+}
+
+priv fn stream_url_with_retry(
+    url: str,
+    sink_kind: u32,
+    sink_handle: i64,
+    record_handle: i64,
+    attempts: u64,
+) -> i64 needs { bs_win.StreamIo } {
+    let max_try = if attempts > 0 { attempts } else { 1u64 }
+    let last_rc: i64 = 0i64
+    for attempt in 0..max_try {
+        let rc = bs_win.StreamIo.stream_url_to_sink(url, sink_kind, sink_handle, record_handle)
+        if rc > 0i64 || rc == -1i64 {
+            return rc
+        }
+        last_rc = rc
+        if attempt + 1 < max_try {
+            bs_win.StreamIo.sleep_ms(250u32)
+        }
+    }
+    last_rc
 }
 
 priv fn resolve_variants(
@@ -432,7 +614,7 @@ priv fn resolve_variants(
             .Some(move v)
         }
         .Twitch | .Auto => {
-            let v = bs_twitch.fetch_variants(opts.url_or_channel, opts.oauth_token, opts.low_latency) catch {
+            let v = bs_twitch.fetch_variants(opts.url_or_channel, opts.oauth_token, opts.low_latency, opts.supported_codecs) catch {
                 bs_twitch.TwitchError.StreamOffline => {
                     bs_win.StreamIo.log_err("[bloodstream:twitch] Channel is offline.")
                     return .None
@@ -451,7 +633,7 @@ priv fn refresh_playlist_url(
     kind: PluginKind,
     opts: CliOptions,
 ) -> Option<str> needs { bs_win.HttpClient, bs_win.StreamIo } {
-    bs_win.StreamIo.log_err("[bloodstream] Refreshing playlist / playback token...")
+    log_info(opts.quiet, "[bloodstream] Refreshing playlist / playback token...")
     let .Some(variants) = resolve_variants(kind, opts) else {
         return .None
     }
@@ -468,11 +650,12 @@ priv fn stream_hls_loop(
 ) -> u8 needs { std.sys.Stdio, bs_win.HttpClient, bs_win.StreamIo } {
     let sink_kind: u32 = 0u32
     let sink_handle: i64 = 0i64
+    let record_handle: i64 = 0i64
 
     if opts.mode == .Player {
         sink_kind = 1u32
         let cmdline = build_player_cmdline(opts.player, opts.player_args)
-        bs_win.StreamIo.log_err("[bloodstream] Launching player: ${cmdline}")
+        log_info(opts.quiet, "[bloodstream] Launching player: ${cmdline}")
         let h = bs_win.StreamIo.spawn_player(cmdline) catch {
             bs_win.OsError.Win32 { code } => {
                 bs_win.StreamIo.log_err("[bloodstream] Failed to start player (Win32 error ${code})")
@@ -532,16 +715,36 @@ priv fn stream_hls_loop(
         sink_handle = fh
     }
 
+    if !opts.record_path.is_empty() && opts.mode != .File {
+        log_info(opts.quiet, "[bloodstream] Mirroring recording to ${opts.record_path}")
+        let rh = bs_win.StreamIo.open_output_file(opts.record_path, opts.force_overwrite) catch {
+            bs_win.OsError.Win32 { code } => {
+                bs_win.StreamIo.log_err("[bloodstream] Failed to open --record file '${opts.record_path}' (Win32 ${code}; use --force to overwrite)")
+                if sink_kind == 1u32 && sink_handle > 0i64 { bs_win.StreamIo.close_player(sink_handle) }
+                if sink_kind == 2u32 && sink_handle > 0i64 { bs_win.StreamIo.http_close(sink_handle) }
+                return 1u8
+            }
+            bs_win.OsError.InvalidUtf8 => {
+                bs_win.StreamIo.log_err("[bloodstream] Invalid UTF-8 in --record path")
+                return 1u8
+            }
+        }
+        record_handle = rh
+    }
+
     let enc_buf: Vec<u8> = []
     let dec_buf: Vec<u8> = []
     let key_buf: Vec<u8> = []
     let cached_key_uri = ""
     let cached_key: Vec<u8> = []
+    let sent_map_uri = ""
 
     let playlist_url = initial_playlist_url.clone()
     let next_min_seq: u64 = 0
     let initialized = false
     let segments_sent: u64 = 0
+    let streamed_ms: u64 = 0
+    let max_duration_ms = opts.duration_secs * 1000u64
     let consecutive_errors: u64 = 0
     let empty_polls: u64 = 0
     let refresh_count: u64 = 0
@@ -585,7 +788,7 @@ priv fn stream_hls_loop(
                     continue
                 }
             }
-            bs_win.StreamIo.log_err("[bloodstream] Stream ended (HTTP ${pl_resp.status})")
+            log_info(opts.quiet, "[bloodstream] Stream ended (HTTP ${pl_resp.status})")
             break
         }
         if pl_resp.status != 200u32 {
@@ -620,7 +823,18 @@ priv fn stream_hls_loop(
 
         if !initialized && !pl.segments.is_empty() {
             if pl.is_endlist {
-                next_min_seq = pl.segments[0].seq
+                let target_ms = opts.start_offset_secs * 1000u64
+                let acc_ms: u64 = 0
+                let start_idx: u64 = 0
+                for j in 0..pl.segments.len() {
+                    if acc_ms >= target_ms {
+                        start_idx = j
+                        break
+                    }
+                    acc_ms += pl.segments[j].duration_ms
+                    start_idx = j
+                }
+                next_min_seq = pl.segments[start_idx].seq
             } else {
                 let n = pl.segments.len()
                 let edge = if opts.hls_live_edge > 0 { opts.hls_live_edge } else { 2u64 }
@@ -644,7 +858,7 @@ priv fn stream_hls_loop(
 
         if new_segs.is_empty() {
             if pl.is_endlist {
-                bs_win.StreamIo.log_err("[bloodstream] VOD finished (${segments_sent} segments).")
+                log_info(opts.quiet, "[bloodstream] VOD finished (${segments_sent} segments).")
                 break
             }
             empty_polls += 1
@@ -674,6 +888,26 @@ priv fn stream_hls_loop(
             let seg = new_segs[i]
             let seg_url = bs_hls.resolve_url(playlist_url, seg.uri)
             let ok = true
+
+            if !seg.map_uri.is_empty() {
+                let resolved_map = bs_hls.resolve_url(playlist_url, seg.map_uri)
+                if resolved_map != sent_map_uri {
+                    let map_rc = stream_url_with_retry(
+                        resolved_map,
+                        sink_kind,
+                        sink_handle,
+                        record_handle,
+                        opts.segment_attempts,
+                    )
+                    if map_rc == -1i64 {
+                        bs_win.StreamIo.log_err("[bloodstream] Output disconnected while sending fMP4 init segment.")
+                        break true
+                    }
+                    if map_rc > 0i64 {
+                        sent_map_uri = resolved_map
+                    }
+                }
+            }
 
             if !seg.key_uri.is_empty() {
                 let resolved_key_url = bs_hls.resolve_url(playlist_url, seg.key_uri)
@@ -714,10 +948,10 @@ priv fn stream_hls_loop(
                 if plain_len <= 0i64 {
                     continue
                 }
-                ok = write_to_sink(sink_kind, sink_handle, dec_buf.items.slice(0, plain_len.to_u64()))
+                ok = write_to_sink(sink_kind, sink_handle, record_handle, dec_buf.items.slice(0, plain_len.to_u64()))
             } else {
                 if prefetched {
-                    let flushed = bs_win.StreamIo.prefetch_flush(sink_kind, sink_handle)
+                    let flushed = bs_win.StreamIo.prefetch_flush(sink_kind, sink_handle, record_handle)
                     prefetched = false
                     if flushed == -1i64 {
                         ok = false
@@ -725,11 +959,17 @@ priv fn stream_hls_loop(
                         continue
                     }
                 } else {
-                    if use_prefetch && i + 1 < new_segs.len() && new_segs[i + 1].key_uri.is_empty() {
+                    if use_prefetch && i + 1 < new_segs.len() && new_segs[i + 1].key_uri.is_empty() && new_segs[i + 1].map_uri == seg.map_uri {
                         let next_url = bs_hls.resolve_url(playlist_url, new_segs[i + 1].uri)
                         prefetched = bs_win.StreamIo.prefetch_start(next_url)
                     }
-                    let streamed = bs_win.StreamIo.stream_url_to_sink(seg_url, sink_kind, sink_handle)
+                    let streamed = stream_url_with_retry(
+                        seg_url,
+                        sink_kind,
+                        sink_handle,
+                        record_handle,
+                        opts.segment_attempts,
+                    )
                     if streamed == -1i64 {
                         ok = false
                     } else if streamed <= 0i64 {
@@ -739,14 +979,19 @@ priv fn stream_hls_loop(
             }
 
             if !ok {
-                bs_win.StreamIo.log_err("[bloodstream] Output disconnected, exiting.")
+                log_info(opts.quiet, "[bloodstream] Output disconnected, exiting.")
                 break true
             }
             if seg.seq + 1 > next_min_seq {
                 next_min_seq = seg.seq + 1
             }
             segments_sent += 1
+            streamed_ms += seg.duration_ms
             if opts.max_segments > 0 && segments_sent >= opts.max_segments {
+                break true
+            }
+            if max_duration_ms > 0 && streamed_ms >= max_duration_ms {
+                log_info(opts.quiet, "[bloodstream] Reached --hls-duration (${opts.duration_secs}s), exiting.")
                 break true
             }
         } else {
@@ -756,7 +1001,7 @@ priv fn stream_hls_loop(
             break
         }
         if pl.is_endlist {
-            bs_win.StreamIo.log_err("[bloodstream] VOD finished (${segments_sent} segments).")
+            log_info(opts.quiet, "[bloodstream] VOD finished (${segments_sent} segments).")
             break
         }
     }
@@ -766,10 +1011,34 @@ priv fn stream_hls_loop(
     } else if sink_kind == 2u32 && sink_handle > 0i64 {
         bs_win.StreamIo.http_close(sink_handle)
     }
+    if record_handle > 0i64 {
+        bs_win.StreamIo.close_player(record_handle)
+    }
     0u8
 }
 
-priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, bs_win.HttpClient, bs_win.StreamIo } fails { std.sys.IoError } {
+priv fn load_config_defaults(mut opts: CliOptions) needs { std.sys.Fs, std.sys.Env, bs_win.StreamIo } {
+    let explicit = !opts.config_path.is_empty()
+    let path = if explicit {
+        opts.config_path.clone()
+    } else {
+        match std.sys.Env.var("APPDATA") {
+            .Some(appdata) => "${appdata}\\bloodstream\\config"
+            .None => return
+        }
+    }
+    let cfg_opt: Option<str> = try std.sys.Fs.read_text(path)
+    match cfg_opt {
+        .Some(cfg_text) => apply_config_text(mut opts, cfg_text)
+        .None => {
+            if explicit {
+                bs_win.StreamIo.log_err("[bloodstream] Warning: could not read --config '${path}'")
+            }
+        }
+    }
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, bs_win.HttpClient, bs_win.StreamIo } fails { std.sys.IoError } {
     let opts = parse_args(args)
     if opts.show_version {
         print_line("bloodstream 0.1.0")?
@@ -780,20 +1049,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, bs_win.Htt
         return 0u8
     }
 
-    if opts.oauth_token.is_empty() && !opts.config_path.is_empty() {
-        let cfg_opt: Option<str> = try std.sys.Fs.read_text(opts.config_path)
-        match cfg_opt {
-            .Some(cfg_text) => {
-                let tok = extract_oauth_from_config(cfg_text)
-                if !tok.is_empty() {
-                    opts.oauth_token = tok
-                }
-            }
-            .None => {
-                bs_win.StreamIo.log_err("[bloodstream] Warning: could not read --config '${opts.config_path}'")
-            }
-        }
-    }
+    load_config_defaults(mut opts)
 
     let kind = detect_plugin(opts.url_or_channel, opts.plugin)
 
@@ -812,11 +1068,33 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, bs_win.Htt
             bs_win.StreamIo.log_err("[bloodstream] Reached --retry-max (${opts.retry_max}), exiting.")
             return 1u8
         }
-        bs_win.StreamIo.log_err("[bloodstream] Waiting ${opts.retry_streams_secs}s before retry #${attempts + 1}...")
+        log_info(opts.quiet, "[bloodstream] Waiting ${opts.retry_streams_secs}s before retry #${attempts + 1}...")
         bs_win.StreamIo.sleep_ms(opts.retry_streams_secs * 1000u32)
     }
 
-    if opts.mode == .ListStreams {
+    if opts.mode == .ListStreams || (opts.json_output && opts.mode == .Player) {
+        if opts.json_output {
+            let entries: Vec<JsonStreamEntry> = []
+            for i in 0..variants.len() {
+                let v = variants[i]
+                entries.push(JsonStreamEntry {
+                    name: v.name.clone(),
+                    bandwidth: v.bandwidth,
+                    width: v.width,
+                    height: v.height,
+                    fps_millis: v.fps_millis,
+                    is_audio_only: v.is_audio_only,
+                    url: v.uri.clone(),
+                })
+            }
+            let payload = JsonListResponse {
+                plugin: plugin_label(kind),
+                target: opts.url_or_channel.clone(),
+                streams: move entries,
+            }
+            print_line(std.json.encode(payload))?
+            return 0u8
+        }
         let names: Vec<str> = []
         for i in 0..variants.len() {
             names.push("${variants[i].name} (${variants[i].bandwidth / 1000} kbps)")
@@ -832,6 +1110,17 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, bs_win.Htt
 
     let chosen = variants[idx]
     if opts.mode == .StreamUrl {
+        if opts.json_output {
+            let payload = JsonUrlResponse {
+                plugin: plugin_label(kind),
+                target: opts.url_or_channel.clone(),
+                selected: chosen.name.clone(),
+                bandwidth: chosen.bandwidth,
+                url: chosen.uri.clone(),
+            }
+            print_line(std.json.encode(payload))?
+            return 0u8
+        }
         print_line(chosen.uri)?
         return 0u8
     }
