@@ -56,6 +56,7 @@ pub fn parse_generic_m3u8(url: str, body: str) -> Vec<bs_hls.StreamVariant> fail
         let raw_vars = bs_hls.parse_master_playlist(trimmed) catch {
             bs_hls.HlsError.NotM3u8 => fail .BadPlaylist
             bs_hls.HlsError.EmptyPlaylist => fail .BadPlaylist
+            bs_hls.HlsError.InvalidByteRange => fail .BadPlaylist
         }
         let resolved: Vec<bs_hls.StreamVariant> = []
         for i in 0..raw_vars.len() {

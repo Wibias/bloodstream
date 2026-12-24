@@ -592,13 +592,14 @@ pub fn format_extra_http_headers(headers: [str], cookies: [str]) -> str {
             continue
         }
         let eq = h.find("=") catch { NotFound { .. } => h.len() }
-        if eq < h.len() {
+        let colon = h.find(":") catch { NotFound { .. } => h.len() }
+        if colon < h.len() && colon < eq {
+            out.push(h)
+            out.push("\r\n")
+        } else if eq < h.len() {
             out.push(h[0..eq].trim())
             out.push(": ")
             out.push(h[(eq + 1)..h.len()].trim())
-            out.push("\r\n")
-        } else if h.contains(":") {
-            out.push(h)
             out.push("\r\n")
         }
     }
@@ -653,7 +654,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     print_line("  --http-header <KEY=VALUE>         Add custom HTTP request header (repeatable)")?
     print_line("  --http-cookie <KEY=VALUE>         Add custom HTTP cookie (repeatable)")?
     print_line("  --http-timeout <SEC>              HTTP connect/read timeout in seconds (default: 20)")?
-    print_line("  --retry-open <N>                  Retry transient open failures N times (default: 1)")?
+    print_line("  --retry-open <N>                  Max open attempts on transient failures (default: 1)")?
     print_line("  --stream-url                      Print resolved HLS variant playlist URL")?
     print_line("  --list-streams                    List available qualities for the stream")?
     print_line("  --plugin <NAME>                   Force plugin: twitch | kick | youtube | hls")?
@@ -680,12 +681,19 @@ priv fn log_info(quiet: bool, msg: str) needs { bs_win.StreamIo } {
     }
 }
 
+pub fn validate_mode_options(options: CliOptions) -> Option<str> {
+    if options.mode == .Passthrough && (!options.record_path.is_empty() || !options.output_path.is_empty()) {
+        return .Some("[bloodstream] --record and --output are not supported with --player-passthrough hls.")
+    }
+    .None
+}
+
 priv fn write_to_sink(
     sink_kind: u32,
     sink_handle: i64,
     record_handle: i64,
     data: [u8],
-) -> bool needs { bs_win.StreamIo } {
+) -> i64 needs { bs_win.StreamIo } {
     let ok = if sink_kind == 0u32 {
         bs_win.StreamIo.write_stdout_bin(data)
     } else if sink_kind == 1u32 || sink_kind == 3u32 {
@@ -693,10 +701,15 @@ priv fn write_to_sink(
     } else {
         bs_win.StreamIo.http_send(sink_handle, data)
     }
-    if ok && record_handle > 0i64 {
-        return bs_win.StreamIo.write_player(record_handle, data)
+    if !ok {
+        return -1i64
     }
-    ok
+    if record_handle > 0i64 {
+        if !bs_win.StreamIo.write_player(record_handle, data) {
+            return -4i64
+        }
+    }
+    1i64
 }
 
 priv fn stream_url_with_retry(
@@ -711,7 +724,9 @@ priv fn stream_url_with_retry(
     let last_rc: i64 = 0i64
     for attempt in 0..max_try {
         let rc = bs_win.StreamIo.stream_url_to_sink(url, range_hdr, sink_kind, sink_handle, record_handle)
-        if rc > 0i64 || rc == -1i64 {
+        // Return immediately on success (>0), primary sink disconnect (-1),
+        // mid-body read error after partial output (-3), or recording write failure (-4).
+        if rc > 0i64 || rc == -1i64 || rc == -3i64 || rc == -4i64 {
             return rc
         }
         last_rc = rc
@@ -983,6 +998,10 @@ priv fn stream_hls_loop(
                 bs_win.StreamIo.sleep_ms(1000u32)
                 continue
             }
+            bs_hls.HlsError.InvalidByteRange => {
+                bs_win.StreamIo.log_err("[bloodstream] Invalid #EXT-X-BYTERANGE in media playlist.")
+                break
+            }
         }
         if pl.has_unsupported_encryption {
             bs_win.StreamIo.log_err("[bloodstream] Unsupported HLS encryption method (only AES-128 and NONE supported).")
@@ -1052,132 +1071,161 @@ priv fn stream_hls_loop(
 
         let use_prefetch = opts.segment_threads > 1 && new_segs.len() >= 2
         let prefetched = false
+        let prefetched_idx: i64 = -1i64
+        let stop_now = false
+        let seg_idx: u64 = 0
 
-        let stop_now = for i in 0..new_segs.len() {
-            let seg = new_segs[i]
+        while seg_idx < new_segs.len() {
+            let seg = new_segs[seg_idx]
             let seg_url = bs_hls.resolve_url(playlist_url, seg.uri)
-            let ok = true
+            let sink_rc: i64 = 1i64
+            let skip_seg = false
 
             if !seg.map_uri.is_empty() {
                 let resolved_map = bs_hls.resolve_url(playlist_url, seg.map_uri)
-                if resolved_map != sent_map_uri {
+                let map_range_hdr = bs_hls.format_byte_range_header(seg.map_byte_range_len, seg.map_byte_range_offset)
+                let map_key = "${resolved_map}|${map_range_hdr}"
+                if map_key != sent_map_uri {
                     let map_rc = stream_url_with_retry(
                         resolved_map,
-                        "",
+                        map_range_hdr,
                         sink_kind,
                         sink_handle,
                         record_handle,
                         opts.segment_attempts,
                     )
-                    if map_rc == -1i64 {
-                        bs_win.StreamIo.log_err("[bloodstream] Output disconnected while sending fMP4 init segment.")
-                        break true
-                    }
-                    if map_rc > 0i64 {
-                        sent_map_uri = resolved_map
+                    if map_rc == -1i64 || map_rc == -4i64 {
+                        sink_rc = map_rc
+                    } else if map_rc > 0i64 {
+                        sent_map_uri = map_key
+                    } else {
+                        skip_seg = true
                     }
                 }
             }
 
-            if !seg.key_uri.is_empty() {
-                let resolved_key_url = bs_hls.resolve_url(playlist_url, seg.key_uri)
-                if resolved_key_url != cached_key_uri || cached_key.len() != 16 {
-                    if key_buf.is_empty() {
-                        for _ in 0..64u64 { key_buf.push(0u8) }
+            if sink_rc > 0i64 && !skip_seg {
+                if !seg.key_uri.is_empty() {
+                    let resolved_key_url = bs_hls.resolve_url(playlist_url, seg.key_uri)
+                    if resolved_key_url != cached_key_uri || cached_key.len() != 16 {
+                        if key_buf.is_empty() {
+                            for _ in 0..64u64 { key_buf.push(0u8) }
+                        }
+                        let (kst, kn) = bs_win.HttpClient.get_bytes_into(resolved_key_url, mut key_buf) catch {
+                            bs_win.OsError.Win32 { .. } => { seg_idx += 1; continue }
+                            bs_win.OsError.InvalidUtf8 => { seg_idx += 1; continue }
+                        }
+                        if kst != 200u32 || kn != 16 {
+                            seg_idx += 1
+                            continue
+                        }
+                        cached_key = key_buf.slice(0, 16)
+                        cached_key_uri = resolved_key_url
                     }
-                    let (kst, kn) = bs_win.HttpClient.get_bytes_into(resolved_key_url, mut key_buf) catch {
-                        bs_win.OsError.Win32 { .. } => { continue }
-                        bs_win.OsError.InvalidUtf8 => { continue }
+                    if enc_buf.is_empty() {
+                        for _ in 0..4194304u64 {
+                            enc_buf.push(0u8)
+                            dec_buf.push(0u8)
+                        }
                     }
-                    if kst != 200u32 || kn != 16 {
+                    let (st, nbytes) = bs_win.HttpClient.get_bytes_into(seg_url, mut enc_buf) catch {
+                        bs_win.OsError.Win32 { .. } => { seg_idx += 1; continue }
+                        bs_win.OsError.InvalidUtf8 => { seg_idx += 1; continue }
+                    }
+                    if st != 200u32 || nbytes == 0 {
+                        seg_idx += 1
                         continue
                     }
-                    cached_key = key_buf.slice(0, 16)
-                    cached_key_uri = resolved_key_url
-                }
-                if enc_buf.is_empty() {
-                    for _ in 0..4194304u64 {
-                        enc_buf.push(0u8)
-                        dec_buf.push(0u8)
-                    }
-                }
-                let (st, nbytes) = bs_win.HttpClient.get_bytes_into(seg_url, mut enc_buf) catch {
-                    bs_win.OsError.Win32 { .. } => { continue }
-                    bs_win.OsError.InvalidUtf8 => { continue }
-                }
-                if st != 200u32 || nbytes == 0 {
-                    continue
-                }
-                let iv = bs_hls.segment_iv(seg.key_iv, seg.seq)
-                let plain_len = bs_win.StreamIo.aes128_cbc_decrypt(
-                    cached_key.view_of(),
-                    iv.view_of(),
-                    enc_buf.items.slice(0, nbytes),
-                    mut dec_buf,
-                )
-                if plain_len <= 0i64 {
-                    continue
-                }
-                ok = write_to_sink(sink_kind, sink_handle, record_handle, dec_buf.items.slice(0, plain_len.to_u64()))
-            } else {
-                if prefetched {
-                    let flushed = bs_win.StreamIo.prefetch_flush(sink_kind, sink_handle, record_handle)
-                    prefetched = false
-                    if flushed == -1i64 {
-                        ok = false
-                    } else if flushed <= 0i64 {
+                    let iv = bs_hls.segment_iv(seg.key_iv, seg.seq)
+                    let plain_len = bs_win.StreamIo.aes128_cbc_decrypt(
+                        cached_key.view_of(),
+                        iv.view_of(),
+                        enc_buf.items.slice(0, nbytes),
+                        mut dec_buf,
+                    )
+                    if plain_len <= 0i64 {
+                        seg_idx += 1
                         continue
                     }
+                    sink_rc = write_to_sink(sink_kind, sink_handle, record_handle, dec_buf.items.slice(0, plain_len.to_u64()))
                 } else {
-                    let br_hdr = bs_hls.format_byte_range_header(seg.byte_range_len, seg.byte_range_offset)
-                    if use_prefetch && br_hdr.is_empty() && i + 1 < new_segs.len() && new_segs[i + 1].key_uri.is_empty() && new_segs[i + 1].map_uri == seg.map_uri && new_segs[i + 1].byte_range_len == 0u64 {
-                        let next_url = bs_hls.resolve_url(playlist_url, new_segs[i + 1].uri)
-                        prefetched = bs_win.StreamIo.prefetch_start(next_url)
-                    }
-                    let streamed = stream_url_with_retry(
-                        seg_url,
-                        br_hdr,
-                        sink_kind,
-                        sink_handle,
-                        record_handle,
-                        opts.segment_attempts,
-                    )
-                    if streamed == -1i64 {
-                        ok = false
-                    } else if streamed <= 0i64 {
-                        continue
+                    if prefetched && prefetched_idx == seg_idx.to_i64() {
+                        let flushed = bs_win.StreamIo.prefetch_flush(sink_kind, sink_handle, record_handle)
+                        prefetched = false
+                        prefetched_idx = -1i64
+                        if flushed == -1i64 || flushed == -4i64 {
+                            sink_rc = flushed
+                        } else if flushed <= 0i64 {
+                            skip_seg = true
+                        }
+                    } else {
+                        let br_hdr = bs_hls.format_byte_range_header(seg.byte_range_len, seg.byte_range_offset)
+                        if use_prefetch && !prefetched && br_hdr.is_empty() && seg_idx + 1 < new_segs.len() && new_segs[seg_idx + 1].key_uri.is_empty() && new_segs[seg_idx + 1].map_uri == seg.map_uri && new_segs[seg_idx + 1].byte_range_len == 0u64 {
+                            let next_url = bs_hls.resolve_url(playlist_url, new_segs[seg_idx + 1].uri)
+                            if bs_win.StreamIo.prefetch_start(next_url) {
+                                prefetched = true
+                                prefetched_idx = (seg_idx + 1).to_i64()
+                            }
+                        }
+                        let streamed = stream_url_with_retry(
+                            seg_url,
+                            br_hdr,
+                            sink_kind,
+                            sink_handle,
+                            record_handle,
+                            opts.segment_attempts,
+                        )
+                        if streamed == -1i64 || streamed == -4i64 {
+                            sink_rc = streamed
+                        } else if streamed <= 0i64 {
+                            skip_seg = true
+                        }
                     }
                 }
             }
 
-            if !ok {
+            if sink_rc == -4i64 {
+                bs_win.StreamIo.log_err("[bloodstream] Recording file write failed, exiting.")
+                stop_now = true
+                break
+            }
+            if sink_rc == -1i64 {
                 if opts.http_continuous && listen_handle > 0i64 {
                     bs_win.StreamIo.http_close(sink_handle)
                     log_info(opts.quiet, "[bloodstream] Player disconnected; waiting for reconnect on http://${opts.http_interface}:${opts.http_port}/")
                     let next_cs = bs_win.StreamIo.http_accept_keep_listening(listen_handle) catch {
-                        bs_win.OsError.Win32 { .. } => break true
-                        bs_win.OsError.InvalidUtf8 => break true
+                        bs_win.OsError.Win32 { .. } => { stop_now = true; break }
+                        bs_win.OsError.InvalidUtf8 => { stop_now = true; break }
                     }
                     sink_handle = next_cs
+                    // Reset init-segment state so the new client receives #EXT-X-MAP,
+                    // and keep seg_idx unchanged so the interrupted segment is retried.
+                    sent_map_uri = ""
                     continue
                 }
                 log_info(opts.quiet, "[bloodstream] Output disconnected, exiting.")
-                break true
+                stop_now = true
+                break
+            }
+            if skip_seg {
+                seg_idx += 1
+                continue
             }
             if seg.seq + 1 > next_min_seq {
                 next_min_seq = seg.seq + 1
             }
             segments_sent += 1
             streamed_ms += seg.duration_ms
+            seg_idx += 1
             if opts.max_segments > 0 && segments_sent >= opts.max_segments {
-                break true
+                stop_now = true
+                break
             }
             if max_duration_ms > 0 && streamed_ms >= max_duration_ms {
                 log_info(opts.quiet, "[bloodstream] Reached --hls-duration (${opts.duration_secs}s), exiting.")
-                break true
+                stop_now = true
+                break
             }
-        } else {
-            false
         }
         if stop_now {
             break
@@ -1235,6 +1283,11 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     }
 
     load_config_defaults(mut opts)
+
+    if validate_mode_options(opts) is .Some(err_msg) {
+        bs_win.StreamIo.log_err(err_msg)
+        return 1u8
+    }
 
     let extra_hdrs = format_extra_http_headers(opts.http_headers.view_of(), opts.http_cookies.view_of())
     if !opts.http_proxy.is_empty() || !extra_hdrs.is_empty() || opts.http_timeout_secs != 20u32 {

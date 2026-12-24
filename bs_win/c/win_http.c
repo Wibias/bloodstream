@@ -479,7 +479,8 @@ int64_t bs_http_stream_url(
     )) {
         goto cleanup;
     }
-    if (status != 200 && status != 206) {
+    int has_range = (range_hdr && range_hdr_len > 0);
+    if (has_range ? (status != 206) : (status != 200)) {
         result = 0;
         goto cleanup;
     }
@@ -489,7 +490,7 @@ int64_t bs_http_stream_url(
     for (;;) {
         DWORD read_now = 0;
         if (!WinHttpReadData(hRequest, chunk, sizeof(chunk), &read_now)) {
-            result = -2;
+            result = (total > 0) ? -3 : -2;
             goto cleanup;
         }
         if (read_now == 0) break;
@@ -507,7 +508,7 @@ int64_t bs_http_stream_url(
         }
         if (record_handle > 0) {
             if (!bs_pipe_write(record_handle, chunk, (size_t)read_now)) {
-                result = -1;
+                result = -4;
                 goto cleanup;
             }
         }
@@ -585,10 +586,15 @@ int64_t bs_prefetch_flush(uint32_t sink_kind, int64_t sink_handle, int64_t recor
     } else {
         ok = bs_http_server_send(sink_handle, g_prefetch.buf, (size_t)g_prefetch.bytes);
     }
-    if (ok && record_handle > 0) {
-        ok = bs_pipe_write(record_handle, g_prefetch.buf, (size_t)g_prefetch.bytes);
+    if (!ok) {
+        return -1;
     }
-    return ok ? g_prefetch.bytes : -1;
+    if (record_handle > 0) {
+        if (!bs_pipe_write(record_handle, g_prefetch.buf, (size_t)g_prefetch.bytes)) {
+            return -4;
+        }
+    }
+    return g_prefetch.bytes;
 }
 
 int64_t bs_aes128_cbc_decrypt(
