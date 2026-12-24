@@ -176,6 +176,18 @@ test "parse_args handles HTTP proxy/headers/cookies/timeout, passthrough, contin
     let bad_hdrs: Vec<str> = ["X-Ok=1", "X-Bad=1\r\nX-Injected: yes"]
     let bad_cookies: Vec<str> = ["a=1", "b=2\nX-Evil: 1"]
     assert format_extra_http_headers(bad_hdrs.view_of(), bad_cookies.view_of()) == "X-Ok: 1\r\nCookie: a=1\r\n"
+
+    // Colon-form headers with '=' in value (e.g. base64 tokens) must stay colon-form
+    let mixed_hdrs: Vec<str> = ["Authorization: Bearer abc==", "Authorization=Bearer def=="]
+    let empty_cookies: Vec<str> = []
+    assert format_extra_http_headers(mixed_hdrs.view_of(), empty_cookies.view_of()) == "Authorization: Bearer abc==\r\nAuthorization: Bearer def==\r\n"
+
+    // Passthrough mode must reject --record and --output instead of silently ignoring them
+    let rec_pt_args: Vec<str> = ["--player-passthrough=hls", "--record=out.ts", "https://cdn.example.com/a.m3u8"]
+    assert validate_mode_options(parse_args(rec_pt_args.view_of())).is_some()
+    let out_pt_args: Vec<str> = ["-o", "out.ts", "--player-passthrough=hls", "https://cdn.example.com/a.m3u8"]
+    assert validate_mode_options(parse_args(out_pt_args.view_of())).is_some()
+    assert validate_mode_options(opts).is_none()
 }
 
 test "detect_plugin routes DASH .mpd and build_ffmpeg_mux_cmdline formats separate audio mux" {
