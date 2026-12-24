@@ -95,7 +95,7 @@ test "prop: filter_live_segments with skip_ads never emits ads and is strictly i
     let after = base_seq + t.uint_span(0, count)
     let filtered = filter_live_segments(pl.segments.view_of(), SegmentFilter {
         skip_ads: true,
-        after_seq: after,
+        min_seq: after + 1,
         include_prefetch: true,
     })
     let prev = after
