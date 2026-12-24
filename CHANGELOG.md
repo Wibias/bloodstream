@@ -2,6 +2,20 @@
 
 All notable changes to **Bloodstream** are documented in this file.
 
+## [0.3.0] - 2026-12-24
+
+### Added
+- **Native Live & VOD DASH Streaming (`bs_dash`, `bs_cli`):**
+  - Added `<SegmentTemplate>` and `<SegmentTimeline>` parsing (`$RepresentationID$`, `$Bandwidth$`, `$Number$`, `$Time$`, `$$`, `<S t d r/>` repeats, and `minimumUpdatePeriod`) plus native `stream_dash_loop` playback without requiring external `ffmpeg`.
+- **4-Slot Parallel Prefetch Ring Buffer (`bs_win`, `bs_cli`):**
+  - Upgraded the segment prefetcher from 1-slot lookahead to a 4-slot parallel Win32 worker ring buffer (`--stream-segment-threads N`, clamped up to 4 concurrent prefetch slots).
+- **YouTube VOD Support (`bs_youtube`, `bs_cli`):**
+  - Added `extract_vod_variants` for YouTube VODs via `streamingData.formats` (muxed progressive MP4) and `streamingData.adaptiveFormats` (paired high-res video + audio via `audio_uri`), with InnerTube iOS player fallback.
+- **WinHTTP HTTP/2 Negotiation (`bs_win`):**
+  - Enabled `WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL = WINHTTP_PROTOCOL_FLAG_HTTP2` on pooled WinHTTP sessions for automatic ALPN HTTP/2 negotiation with transparent HTTP/1.1 fallback.
+- **Release & Toolchain Automation (`.github/workflows`):**
+  - Upgraded CI and Release workflows to Blood `0.0.22` and automated `v<version>` tagging and GitHub Release publication on `main`.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

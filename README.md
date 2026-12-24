@@ -5,10 +5,10 @@ Lightweight native **Blood** alternative to Streamlink on Windows x64 — zero P
 ## Supported Plugins
 
 - **Twitch** (`https://twitch.tv/<channel>`, bare `<channel>`, VOD `https://twitch.tv/videos/<id>`, or Clip `https://clips.twitch.tv/<slug>` / `https://twitch.tv/<channel>/clip/<slug>`) — GQL `PlaybackAccessToken` + Usher HLS, GQL `VideoAccessToken_Clip` signed MP4 clips, `--twitch-low-latency`, `--twitch-supported-codecs` (H.264 / HEVC / AV1), `--twitch-api-header`, built-in stitched-ad filtering, automatic token refresh/reconnect
-- **YouTube Live** (`youtube.com/watch?v=...`, `youtu.be/...`, `youtube.com/live/...`, `youtube.com/@handle/live`) — EU consent cookie handling + `hlsManifestUrl` / InnerTube fallback
+- **YouTube Live & VOD** (`youtube.com/watch?v=...`, `youtu.be/...`, `youtube.com/live/...`, `youtube.com/@handle/live`) — EU consent cookie handling, live `hlsManifestUrl` + InnerTube fallback, and VOD `streamingData.formats` / `adaptiveFormats` extraction
 - **Kick** (`https://kick.com/<channel>`) — Kick v2 channel API `playback_url` HLS extraction
 - **Generic HLS** (`https://.../playlist.m3u8`, `hls://...`, `hlsvariant://...`) — master & media M3U8, relative URIs, VOD `#EXT-X-ENDLIST`, fMP4 `#EXT-X-MAP`, `#EXT-X-BYTERANGE`, `#EXT-X-KEY` (AES-128-CBC via Windows CNG), LL-HLS `#EXT-X-PART`, separate `#EXT-X-MEDIA:TYPE=AUDIO` tracks
-- **DASH** (`https://.../manifest.mpd`, `dash://...`) — MPD video/audio `<Representation>` parsing with optional `ffmpeg` remuxing
+- **DASH** (`https://.../manifest.mpd`, `dash://...`) — native `<SegmentTemplate>` / `<SegmentTimeline>` live & VOD streaming plus `<BaseURL>` representations with optional `ffmpeg` remuxing
 - **Direct HTTP Progressive** (`httpstream://...` or direct `.mp4` / `.ts` / `.flv` / `.mkv` / `.webm` URLs) — zero-copy 32 KiB chunked streaming across player, stdout, loopback HTTP, and file recording
 
 ## Benchmark (Windows 11 x64, live Twitch `bobross` `720p`)
@@ -23,13 +23,13 @@ Lightweight native **Blood** alternative to Streamlink on Windows x64 — zero P
 
 ## Packages
 
-- `bs_win` — Native Windows HTTP (`winhttp.dll` with session pooling, proxy/header/cookie/timeout config, 32 KiB chunked streaming, 1-slot parallel lookahead prefetch), loopback HTTP server (`ws2_32.dll`), Win32 file/pipe I/O, and Windows CNG AES-128-CBC (`bcrypt.dll`)
+- `bs_win` — Native Windows HTTP (`winhttp.dll` with HTTP/2 ALPN, session pooling, proxy/header/cookie/timeout config, 32 KiB chunked streaming, 4-slot parallel prefetch ring buffer), loopback HTTP server (`ws2_32.dll`), Win32 file/pipe I/O, and Windows CNG AES-128-CBC (`bcrypt.dll`)
 - `bs_hls` — Pure Blood HLS (M3U8) parser (`#EXT-X-MAP`, `#EXT-X-BYTERANGE`, `#EXT-X-KEY`, `#EXT-X-ENDLIST`, `#EXT-X-PART`, `#EXT-X-MEDIA:TYPE=AUDIO`), relative URL resolver, quality fallback selector, and Twitch stitched-ad filter
-- `bs_dash` — Pure Blood DASH (`.mpd` / `dash://`) manifest parser
+- `bs_dash` — Pure Blood DASH (`.mpd` / `dash://`) manifest parser (`<BaseURL>`, `<SegmentTemplate>`, `<SegmentTimeline>`)
 - `bs_generic` — Generic `.m3u8` / `hls://` / `hlsvariant://` plugin
 - `bs_twitch` — Twitch live, VOD, and Clip GQL + Usher plugin
 - `bs_kick` — Kick.com plugin
-- `bs_youtube` — YouTube Live plugin
+- `bs_youtube` — YouTube Live & VOD plugin
 - `bs_cli` — Streamlink-compatible CLI binary (`bloodstream.exe`) + direct HTTP progressive streaming
 
 ## Build & Test (Windows x64, Blood `0.0.22`)

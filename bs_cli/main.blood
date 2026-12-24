@@ -731,7 +731,7 @@ priv fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    print_line("bloodstream 0.2.0 — native Blood HLS streamer (Streamlink-compatible)")?
+    print_line("bloodstream 0.3.0 — native Blood HLS streamer (Streamlink-compatible)")?
     print_line("Plugins: twitch (live + VOD + clips), kick, youtube (live), hls (.m3u8 / hls://), dash (.mpd / dash://), http (httpstream:// / .mp4/.ts)")?
     print_line("")?
     print_line("Usage: bloodstream [OPTIONS] <url|channel> [quality]")?
@@ -1707,7 +1707,7 @@ priv fn load_config_defaults(mut opts: CliOptions) needs { std.sys.Fs, std.sys.E
 priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, bs_win.HttpClient, bs_win.StreamIo } fails { std.sys.IoError } {
     let opts = parse_args(args)
     if opts.show_version {
-        print_line("bloodstream 0.2.0")?
+        print_line("bloodstream 0.3.0")?
         return 0u8
     }
     if opts.show_help || opts.url_or_channel.is_empty() {
