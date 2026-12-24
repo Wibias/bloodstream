@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.21"
+
+jobs:
+  build-and-release:
+    name: Build and Release Windows x64
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood toolchain (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:BLOOD_VERSION
+          $archive = "blood-$ver-windows-x86_64.zip"
+          $base = "https://github.com/anomalyco/blood/releases/download/v$ver"
+          $tmp = Join-Path $env:RUNNER_TEMP "blood-dl"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+          Invoke-WebRequest -Uri "$base/$archive" -OutFile (Join-Path $tmp $archive)
+          Invoke-WebRequest -Uri "$base/SHA256SUMS.txt" -OutFile (Join-Path $tmp "SHA256SUMS.txt")
+
+          $line = (Get-Content (Join-Path $tmp "SHA256SUMS.txt") | Where-Object { $_ -match "\s+\*?$([regex]::Escape($archive))$" } | Select-Object -First 1)
+          if (-not $line) { throw "Archive $archive not found in SHA256SUMS.txt" }
+          $expected = ($line -split "\s+")[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Path (Join-Path $tmp $archive) -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "SHA-256 mismatch for $archive (expected $expected, got $actual)"
+          }
+
+          $dest = Join-Path $env:RUNNER_TEMP "blood-$ver"
+          Expand-Archive -Path (Join-Path $tmp $archive) -DestinationPath $dest -Force
+          $bloodExe = Get-ChildItem -Path $dest -Filter "blood.exe" -Recurse | Select-Object -First 1
+          if (-not $bloodExe) { throw "blood.exe not found in extracted archive" }
+
+          $bloodExe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify and build release binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ Build Tools not found" }
+          $vsDevCmd = Join-Path $vsPath "Common7\Tools\VsDevCmd.bat"
+          $clang = "C:\Program Files\LLVM\bin\clang.exe"
+          if (-not (Test-Path $clang)) { throw "LLVM clang.exe not found at $clang" }
+
+          $cmd = @(
+            "call `"$vsDevCmd`" -arch=amd64 -host_arch=amd64 >nul",
+            "set PATH=C:\Program Files\LLVM\bin;%PATH%",
+            "set BLOOD_CC=$clang",
+            "blood check --all-errors",
+            "blood lint",
+            "blood test",
+            "if not exist dist mkdir dist",
+            "blood build bs_cli.main --opt 3 --lto thin -o dist\bloodstream-windows-x64.exe",
+            "dist\bloodstream-windows-x64.exe --version"
+          ) -join " && "
+
+          cmd /c $cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exe = "dist\bloodstream-windows-x64.exe"
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  bloodstream-windows-x64.exe" | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          gh release create $env:TAG_NAME `
+            dist/bloodstream-windows-x64.exe `
+            dist/SHA256SUMS.txt `
+            --title "Bloodstream $env:TAG_NAME" `
+            --generate-notes
