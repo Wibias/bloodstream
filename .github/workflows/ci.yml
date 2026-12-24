@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.21"
+  BLOOD_VERSION: "0.0.22"
 
 jobs:
   blood-windows:
@@ -66,6 +66,8 @@ jobs:
           $clang = "C:\Program Files\LLVM\bin\clang.exe"
           if (-not (Test-Path $clang)) { throw "LLVM clang.exe not found at $clang" }
 
+          New-Item -ItemType Directory -Force -Path target | Out-Null
+
           $cmd = @(
             "call `"$vsDevCmd`" -arch=amd64 -host_arch=amd64 >nul",
             "set PATH=C:\Program Files\LLVM\bin;%PATH%",
@@ -74,7 +76,6 @@ jobs:
             "blood check --all-errors",
             "blood lint",
             "blood test",
-            "if not exist target mkdir target",
             "blood build bs_cli.main -o target\bloodstream.exe",
             "target\bloodstream.exe --version",
             "target\bloodstream.exe --help >nul"
