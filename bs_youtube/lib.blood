@@ -91,7 +91,193 @@ pub fn extract_canonical_video_id(html: str) -> Option<str> {
     .Some(html[start..end].clone())
 }
 
-priv fn fetch_innertube_hls(video_id: str) -> str needs { bs_win.HttpClient } fails { YoutubeError } {
+priv fn json_str_field(obj: str, key: str) -> Option<str> {
+    let needle = "\"${key}\":\""
+    let idx = obj.find(needle) catch { NotFound { .. } => return .None }
+    let start = idx + needle.len()
+    let end = obj.find_from("\"", start) catch { NotFound { .. } => return .None }
+    if end <= start {
+        return .None
+    }
+    .Some(unescape_json_url(obj[start..end].clone()))
+}
+
+priv fn json_u64_field(obj: str, key: str) -> u64 {
+    let needle = "\"${key}\":"
+    let idx = obj.find(needle) catch { NotFound { .. } => return 0u64 }
+    let start = idx + needle.len()
+    let end = start
+    while end < obj.len() {
+        let b = obj.byte(end)
+        if b >= 48u8 && b <= 57u8 {
+            end += 1
+        } else {
+            break
+        }
+    }
+    if end <= start {
+        return 0u64
+    }
+    std.num.parse_u64(obj[start..end]) catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+}
+
+priv fn scan_format_array(text: str, key: str, mut out: Vec<bs_hls.StreamVariant>) {
+    let needle = "\"${key}\":["
+    let arr_start = text.find(needle) catch { NotFound { .. } => return }
+    let pos = arr_start + needle.len()
+    while pos < text.len() {
+        let b = text.byte(pos)
+        if b == 93u8 {
+            break
+        }
+        if b != 123u8 {
+            pos += 1
+            continue
+        }
+        let depth: u64 = 0u64
+        let in_str = false
+        let esc = false
+        let end = pos
+        while end < text.len() {
+            let c = text.byte(end)
+            if in_str {
+                if esc {
+                    esc = false
+                } else if c == 92u8 {
+                    esc = true
+                } else if c == 34u8 {
+                    in_str = false
+                }
+            } else {
+                if c == 34u8 {
+                    in_str = true
+                } else if c == 123u8 {
+                    depth += 1u64
+                } else if c == 125u8 {
+                    if depth <= 1u64 {
+                        end += 1
+                        break
+                    }
+                    depth -= 1u64
+                }
+            }
+            end += 1
+        }
+        let obj = text[pos..end]
+        pos = end
+
+        let .Some(url) = json_str_field(obj, "url") else {
+            continue
+        }
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            continue
+        }
+        let mime = std.text.ascii_lower_str(json_str_field(obj, "mimeType") ?? "")
+        let is_audio = mime.starts_with("audio/")
+        let bw = json_u64_field(obj, "bitrate")
+        let w = json_u64_field(obj, "width")
+        let h = json_u64_field(obj, "height")
+        let fps = json_u64_field(obj, "fps")
+        let qlabel = json_str_field(obj, "qualityLabel") ?? ""
+        let name = if is_audio {
+            "audio_only"
+        } else if !qlabel.is_empty() {
+            qlabel
+        } else if h > 0u64 {
+            "${h}p"
+        } else {
+            "video"
+        }
+        out.push(bs_hls.StreamVariant {
+            name,
+            bandwidth: bw,
+            width: w,
+            height: h,
+            fps_millis: fps * 1000u64,
+            is_audio_only: is_audio,
+            uri: url,
+            audio_uri: "",
+        })
+    }
+}
+
+pub fn extract_vod_variants(json_or_html: str) -> Vec<bs_hls.StreamVariant> fails { YoutubeError } {
+    let muxed: Vec<bs_hls.StreamVariant> = []
+    scan_format_array(json_or_html, "formats", mut muxed)
+
+    let adaptive: Vec<bs_hls.StreamVariant> = []
+    scan_format_array(json_or_html, "adaptiveFormats", mut adaptive)
+
+    let best_audio_uri = ""
+    let best_audio_bw: u64 = 0u64
+    for i in 0..adaptive.len() {
+        let a = adaptive[i]
+        if a.is_audio_only && a.bandwidth >= best_audio_bw {
+            best_audio_bw = a.bandwidth
+            best_audio_uri = a.uri.clone()
+        }
+    }
+
+    let out: Vec<bs_hls.StreamVariant> = []
+    for i in 0..adaptive.len() {
+        let v = adaptive[i]
+        if v.is_audio_only {
+            out.push(bs_hls.StreamVariant {
+                name: v.name.clone(),
+                bandwidth: v.bandwidth,
+                width: 0u64,
+                height: 0u64,
+                fps_millis: 0u64,
+                is_audio_only: true,
+                uri: v.uri.clone(),
+                audio_uri: "",
+            })
+        } else if !best_audio_uri.is_empty() {
+            out.push(bs_hls.StreamVariant {
+                name: v.name.clone(),
+                bandwidth: v.bandwidth,
+                width: v.width,
+                height: v.height,
+                fps_millis: v.fps_millis,
+                is_audio_only: false,
+                uri: v.uri.clone(),
+                audio_uri: best_audio_uri.clone(),
+            })
+        }
+    }
+    for i in 0..muxed.len() {
+        let v = muxed[i]
+        out.push(bs_hls.StreamVariant {
+            name: v.name.clone(),
+            bandwidth: v.bandwidth,
+            width: v.width,
+            height: v.height,
+            fps_millis: v.fps_millis,
+            is_audio_only: v.is_audio_only,
+            uri: v.uri.clone(),
+            audio_uri: "",
+        })
+    }
+    if out.is_empty() {
+        fail .NotLiveOrNoHls
+    }
+    out
+}
+
+priv fn extract_query_video_id(watch_url: str) -> Option<str> {
+    let idx = watch_url.find("v=") catch { NotFound { .. } => return .None }
+    let start = idx + 2
+    let end = watch_url.find_from("&", start) catch { NotFound { .. } => watch_url.len() }
+    if end <= start || end - start > 32 {
+        return .None
+    }
+    .Some(watch_url[start..end].clone())
+}
+
+priv fn fetch_innertube_player(video_id: str) -> str needs { bs_win.HttpClient } fails { YoutubeError } {
     let body = "{\"videoId\":\"${video_id}\",\"context\":{\"client\":{\"clientName\":\"IOS\",\"clientVersion\":\"20.10.4\",\"deviceModel\":\"iPhone16,2\",\"hl\":\"en\",\"gl\":\"US\"}}}"
     let headers = "Content-Type: application/json\r\nUser-Agent: com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3 like Mac OS X)\r\n"
     let resp = bs_win.HttpClient.post_text(
@@ -105,30 +291,10 @@ priv fn fetch_innertube_hls(video_id: str) -> str needs { bs_win.HttpClient } fa
     if resp.status != 200u32 {
         fail .HttpStatus { code: resp.status }
     }
-    extract_hls_manifest_url(resp.body)?
+    resp.body
 }
 
-pub fn fetch_variants(input: str) -> Vec<bs_hls.StreamVariant> needs { bs_win.HttpClient } fails { YoutubeError } {
-    let watch_url = normalize_watch_url(input)?
-    let headers = "Accept-Language: en-US,en;q=0.9\r\nCookie: SOCS=CAI; CONSENT=PENDING+987\r\n"
-    let resp = bs_win.HttpClient.get_text(watch_url, headers) catch {
-        bs_win.OsError.Win32 { code } => fail .OsFailed { code }
-        bs_win.OsError.InvalidUtf8 => fail .NotLiveOrNoHls
-    }
-    if resp.status != 200u32 {
-        fail .HttpStatus { code: resp.status }
-    }
-
-    let hls_url = extract_hls_manifest_url(resp.body) catch {
-        YoutubeError.NotLiveOrNoHls => {
-            let .Some(vid) = extract_canonical_video_id(resp.body) else {
-                fail .NotLiveOrNoHls
-            }
-            fetch_innertube_hls(vid)?
-        }
-        e => fail e
-    }
-
+priv fn fetch_hls_variants(hls_url: str) -> Vec<bs_hls.StreamVariant> needs { bs_win.HttpClient } fails { YoutubeError } {
     let m3u8_resp = bs_win.HttpClient.get_text(hls_url, "") catch {
         bs_win.OsError.Win32 { code } => fail .OsFailed { code }
         bs_win.OsError.InvalidUtf8 => fail .BadPlaylist
@@ -156,4 +322,36 @@ pub fn fetch_variants(input: str) -> Vec<bs_hls.StreamVariant> needs { bs_win.Ht
         })
     }
     resolved
+}
+
+pub fn fetch_variants(input: str) -> Vec<bs_hls.StreamVariant> needs { bs_win.HttpClient } fails { YoutubeError } {
+    let watch_url = normalize_watch_url(input)?
+    let headers = "Accept-Language: en-US,en;q=0.9\r\nCookie: SOCS=CAI; CONSENT=PENDING+987\r\n"
+    let resp = bs_win.HttpClient.get_text(watch_url, headers) catch {
+        bs_win.OsError.Win32 { code } => fail .OsFailed { code }
+        bs_win.OsError.InvalidUtf8 => fail .NotLiveOrNoHls
+    }
+    if resp.status != 200u32 {
+        fail .HttpStatus { code: resp.status }
+    }
+
+    if (try extract_hls_manifest_url(resp.body)) is .Ok(hls_url) {
+        return fetch_hls_variants(hls_url)?
+    }
+
+    let vid_opt: Option<str> = match extract_canonical_video_id(resp.body) {
+        .Some(v) => .Some(v)
+        .None => extract_query_video_id(watch_url)
+    }
+    if vid_opt is .Some(vid) {
+        let player_json = fetch_innertube_player(vid)?
+        if (try extract_hls_manifest_url(player_json)) is .Ok(hls_url) {
+            return fetch_hls_variants(hls_url)?
+        }
+        if (try extract_vod_variants(player_json)) is .Ok(vod_vars) {
+            return vod_vars
+        }
+    }
+
+    extract_vod_variants(resp.body)?
 }
