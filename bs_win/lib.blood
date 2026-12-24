@@ -33,7 +33,8 @@ pub extern service WinNative {
     fn http_server_accept_stream(listen_handle: i64) -> i64 = "bs_http_server_accept_stream"
     fn http_server_send(client_handle: i64, data: [u8]) -> i32 = "bs_http_server_send"
     fn http_server_close(handle: i64) = "bs_http_server_close"
-    fn http_stream_url(url: [u8], sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64 = "bs_http_stream_url"
+    fn http_configure(proxy: [u8], extra_headers: [u8], timeout_ms: u32) = "bs_http_configure"
+    fn http_stream_url(url: [u8], range_hdr: [u8], sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64 = "bs_http_stream_url"
     fn prefetch_start(url: [u8]) -> i32 = "bs_prefetch_start"
     fn prefetch_flush(sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64 = "bs_prefetch_flush"
     fn aes128_cbc_decrypt(
@@ -43,9 +44,12 @@ pub extern service WinNative {
         mut out_buf: [u8],
     ) -> i64 = "bs_aes128_cbc_decrypt"
     fn file_open_write(path: [u8], overwrite: i32) -> i64 = "bs_file_open_write"
+    fn spawn_wait(cmd: [u8]) -> i32 = "bs_spawn_wait"
+    fn http_server_accept_keep_listening(listen_handle: i64) -> i64 = "bs_http_server_accept_keep_listening"
 }
 
 pub service HttpClient {
+    fn configure(proxy: str, extra_headers: str, timeout_ms: u32)
     fn get_text(url: str, headers: str) -> TextResponse fails { OsError }
     fn post_text(url: str, headers: str, body: str) -> TextResponse fails { OsError }
     fn get_bytes_into(url: str, mut buf: Vec<u8>) -> (u32, u64) fails { OsError }
@@ -60,16 +64,24 @@ pub service StreamIo {
     fn close_player(handle: i64)
     fn http_listen(host: str, port: u32) -> i64 fails { OsError }
     fn http_accept_stream(listen_handle: i64) -> i64 fails { OsError }
+    fn http_accept_keep_listening(listen_handle: i64) -> i64 fails { OsError }
     fn http_send(client_handle: i64, data: [u8]) -> bool
     fn http_close(handle: i64)
-    fn stream_url_to_sink(url: str, sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64
+    fn stream_url_to_sink(url: str, range_hdr: str, sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64
     fn prefetch_start(url: str) -> bool
     fn prefetch_flush(sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64
     fn aes128_cbc_decrypt(key: [u8], iv: [u8], ciphertext: [u8], mut out_buf: Vec<u8>) -> i64
     fn open_output_file(path: str, overwrite: bool) -> i64 fails { OsError }
+    fn run_player_direct(cmdline: str) -> i32
 }
 
 pub layer WinHttpClient: HttpClient needs { WinNative } {
+    fn configure(proxy: str, extra_headers: str, timeout_ms: u32) {
+        let p = std.bytes.of_str(proxy)
+        let h = std.bytes.of_str(extra_headers)
+        WinNative.http_configure(p.view_of(), h.view_of(), timeout_ms)
+    }
+
     fn get_text(url: str, headers: str) -> TextResponse fails { OsError } {
         let m = std.bytes.of_str("GET")
         let u = std.bytes.of_str(url)
@@ -194,6 +206,14 @@ pub layer WinStreamIo: StreamIo needs { WinNative } {
         sock
     }
 
+    fn http_accept_keep_listening(listen_handle: i64) -> i64 fails { OsError } {
+        let sock = WinNative.http_server_accept_keep_listening(listen_handle)
+        if sock <= 0i64 {
+            fail .Win32 { code: -sock }
+        }
+        sock
+    }
+
     fn http_send(client_handle: i64, data: [u8]) -> bool {
         WinNative.http_server_send(client_handle, data) != 0i32
     }
@@ -202,9 +222,10 @@ pub layer WinStreamIo: StreamIo needs { WinNative } {
         WinNative.http_server_close(handle)
     }
 
-    fn stream_url_to_sink(url: str, sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64 {
+    fn stream_url_to_sink(url: str, range_hdr: str, sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64 {
         let u = std.bytes.of_str(url)
-        WinNative.http_stream_url(u.view_of(), sink_kind, sink_handle, record_handle)
+        let r = std.bytes.of_str(range_hdr)
+        WinNative.http_stream_url(u.view_of(), r.view_of(), sink_kind, sink_handle, record_handle)
     }
 
     fn prefetch_start(url: str) -> bool {
@@ -229,5 +250,10 @@ pub layer WinStreamIo: StreamIo needs { WinNative } {
             fail .Win32 { code: -h }
         }
         h
+    }
+
+    fn run_player_direct(cmdline: str) -> i32 {
+        let c = std.bytes.of_str(cmdline)
+        WinNative.spawn_wait(c.view_of())
     }
 }

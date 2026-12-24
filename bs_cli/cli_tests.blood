@@ -142,3 +142,26 @@ test "apply_config_text loads defaults without overriding explicit CLI values" {
     assert opts.segment_attempts == 4
     assert opts.oauth_token == "cfg_tok"
 }
+
+test "parse_args handles HTTP proxy/headers/cookies/timeout, passthrough, continuous-http, and retry-open" {
+    let args: Vec<str> = [
+        "--http-proxy=http://127.0.0.1:8888",
+        "--http-header=X-Test=123",
+        "--http-cookie=session=abc",
+        "--http-cookie=lang=de",
+        "--http-timeout=30",
+        "--retry-open=3",
+        "--player-passthrough=hls",
+        "https://cdn.example.com/live/master.m3u8",
+        "best",
+    ]
+    let opts = parse_args(args.view_of())
+    assert opts.http_proxy == "http://127.0.0.1:8888"
+    assert opts.http_timeout_secs == 30u32
+    assert opts.retry_open == 3
+    assert opts.mode == .Passthrough
+    let hdr = format_extra_http_headers(opts.http_headers.view_of(), opts.http_cookies.view_of())
+    assert hdr == "X-Test: 123\r\nCookie: session=abc; lang=de\r\n"
+    let cmd = build_passthrough_cmdline("mpv", "--hwdec=auto", "https://edge/1080.m3u8")
+    assert cmd == "mpv --hwdec=auto \"https://edge/1080.m3u8\""
+}

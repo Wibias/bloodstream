@@ -63,6 +63,16 @@ test "parse_media_playlist detects ENDLIST VODs and AES-128 keys" {
     assert fpl.segments.len() == 2
     assert fpl.segments[0].map_uri == "init_1440p.mp4"
     assert fpl.segments[1].map_uri == "init_1440p.mp4"
+
+    let br = "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:1024@512\nvod.ts\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:2048\nvod.ts\n#EXT-X-ENDLIST\n"
+    let bpl = parse_media_playlist(br)?
+    assert bpl.segments.len() == 2
+    assert bpl.segments[0].byte_range_len == 1024
+    assert bpl.segments[0].byte_range_offset == 512
+    assert format_byte_range_header(bpl.segments[0].byte_range_len, bpl.segments[0].byte_range_offset) == "Range: bytes=512-1535\r\n"
+    assert bpl.segments[1].byte_range_len == 2048
+    assert bpl.segments[1].byte_range_offset == 1536
+    assert format_byte_range_header(bpl.segments[1].byte_range_len, bpl.segments[1].byte_range_offset) == "Range: bytes=1536-3583\r\n"
 }
 
 test "select_variant walks Streamlink comma fallback lists" {
