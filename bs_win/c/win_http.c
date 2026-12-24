@@ -47,6 +47,10 @@ static HINTERNET get_session(void) {
         if (g_session) {
             int t = g_timeout_ms > 0 ? g_timeout_ms : 20000;
             WinHttpSetTimeouts(g_session, t, t, t, t);
+#ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
+            DWORD http_proto = WINHTTP_PROTOCOL_FLAG_HTTP2;
+            WinHttpSetOption(g_session, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http_proto, sizeof(http_proto));
+#endif
         }
     }
     return g_session;
