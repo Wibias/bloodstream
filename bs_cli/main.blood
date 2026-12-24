@@ -567,7 +567,6 @@ pub fn is_safe_http_url(url: str) -> bool {
     }
     for i in 0..url.len() {
         let b = url.byte(i)
-        // Reject ASCII control chars, whitespace (<= 0x20), DEL (0x7f), '"' (0x22), and '\' (0x5c)
         if b <= 32u8 || b == 34u8 || b == 92u8 || b == 127u8 {
             return false
         }

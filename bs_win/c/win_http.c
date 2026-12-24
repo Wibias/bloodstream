@@ -406,7 +406,8 @@ void bs_http_server_close(int64_t handle) {
 
 // sink_kind: 0 = stdout_bin, 1 = player stdin pipe, 2 = loopback HTTP socket, 3 = output file handle.
 // record_handle: optional secondary file handle (>0) that receives a mirrored copy of every chunk.
-// Returns: >0 bytes streamed, 0 on non-200/206 HTTP, -1 on sink disconnected, -2 on network error.
+// Returns: >0 bytes streamed, 0 on unexpected HTTP status (206 required for ranges, 200 otherwise),
+// -1 on primary sink disconnected, -2 on pre-body network error, -3 on mid-body read error, -4 on recording write failure.
 
 int64_t bs_http_stream_url(
     const uint8_t *url, size_t url_len,
