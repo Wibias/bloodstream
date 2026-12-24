@@ -17,3 +17,20 @@ test "parse_mpd_manifest extracts video and separate audio BaseURL representatio
     assert vars[1].is_audio_only
     assert vars[1].uri == "https://cdn.example.com/vod/audio_128k.m4a"
 }
+
+test "parse_segment_timeline_mpd expands SegmentTemplate and SegmentTimeline with repeats" {
+    let xml = r#"<MPD type="dynamic" minimumUpdatePeriod="PT2.5S"><Period><AdaptationSet mimeType="video/mp4"><SegmentTemplate timescale="1000" startNumber="10" initialization="init-$RepresentationID$.mp4" media="seg-$RepresentationID$-$Number$-$Time$.m4s"><SegmentTimeline><S t="5000" d="2000" r="2"/><S d="3000"/></SegmentTimeline></SegmentTemplate><Representation id="v720" bandwidth="2500000" width="1280" height="720"></Representation></AdaptationSet></Period></MPD>"#
+    let pl = parse_segment_timeline_mpd("https://cdn.example.com/live/stream.mpd", xml, "")?
+    assert pl.is_live
+    assert pl.min_update_ms == 2500
+    assert pl.init_uri == "https://cdn.example.com/live/init-v720.mp4"
+    assert pl.segments.len() == 4
+    assert pl.segments[0].seq == 10
+    assert pl.segments[0].duration_ms == 2000
+    assert pl.segments[0].uri == "https://cdn.example.com/live/seg-v720-10-5000.m4s"
+    assert pl.segments[2].seq == 12
+    assert pl.segments[2].uri == "https://cdn.example.com/live/seg-v720-12-9000.m4s"
+    assert pl.segments[3].seq == 13
+    assert pl.segments[3].duration_ms == 3000
+    assert pl.segments[3].uri == "https://cdn.example.com/live/seg-v720-13-11000.m4s"
+}

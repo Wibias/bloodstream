@@ -783,6 +783,14 @@ priv fn log_info(quiet: bool, msg: str) needs { bs_win.StreamIo } {
     }
 }
 
+pub fn compute_prefetch_window(segment_threads: u64) -> u64 {
+    if segment_threads <= 1u64 {
+        return 0u64
+    }
+    let w = segment_threads - 1u64
+    if w > 4u64 { 4u64 } else { w }
+}
+
 pub fn validate_mode_options(options: CliOptions) -> Option<str> {
     if options.mode == .Passthrough && (!options.record_path.is_empty() || !options.output_path.is_empty()) {
         return .Some("[bloodstream] --record and --output are not supported with --player-passthrough hls.")
@@ -1198,9 +1206,8 @@ priv fn stream_hls_loop(
         }
         empty_polls = 0
 
-        let use_prefetch = opts.segment_threads > 1 && new_segs.len() >= 2
-        let prefetched = false
-        let prefetched_idx: i64 = -1i64
+        let pf_window = if new_segs.len() >= 2 { compute_prefetch_window(opts.segment_threads) } else { 0u64 }
+        let pf_segs: Vec<i64> = [-1i64, -1i64, -1i64, -1i64]
         let stop_now = false
         let seg_idx: u64 = 0
 
@@ -1278,10 +1285,29 @@ priv fn stream_hls_loop(
                     }
                     sink_rc = write_to_sink(sink_kind, sink_handle, record_handle, dec_buf.items.slice(0, plain_len.to_u64()))
                 } else {
-                    if prefetched && prefetched_idx == seg_idx.to_i64() {
-                        let flushed = bs_win.StreamIo.prefetch_flush(sink_kind, sink_handle, record_handle)
-                        prefetched = false
-                        prefetched_idx = -1i64
+                    let cur_slot = (seg_idx % 4u64).to_u32()
+                    if pf_window > 0u64 {
+                        for k in 1..=pf_window {
+                            let target_idx = seg_idx + k
+                            if target_idx >= new_segs.len() {
+                                break
+                            }
+                            let slot_k = (target_idx % 4u64).to_u32()
+                            let slot_i = slot_k.to_u64()
+                            if pf_segs[slot_i] == -1i64 {
+                                let cand = new_segs[target_idx]
+                                if cand.key_uri.is_empty() && cand.map_uri == seg.map_uri && cand.byte_range_len == 0u64 {
+                                    let next_url = bs_hls.resolve_url(playlist_url, cand.uri)
+                                    if bs_win.StreamIo.prefetch_start_slot(slot_k, next_url) {
+                                        pf_segs[slot_i] = target_idx.to_i64()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if pf_segs[cur_slot.to_u64()] == seg_idx.to_i64() {
+                        let flushed = bs_win.StreamIo.prefetch_flush_slot(cur_slot, sink_kind, sink_handle, record_handle)
+                        pf_segs[cur_slot.to_u64()] = -1i64
                         if flushed == -1i64 || flushed == -4i64 {
                             sink_rc = flushed
                         } else if flushed <= 0i64 {
@@ -1289,13 +1315,6 @@ priv fn stream_hls_loop(
                         }
                     } else {
                         let br_hdr = bs_hls.format_byte_range_header(seg.byte_range_len, seg.byte_range_offset)
-                        if use_prefetch && !prefetched && br_hdr.is_empty() && seg_idx + 1 < new_segs.len() && new_segs[seg_idx + 1].key_uri.is_empty() && new_segs[seg_idx + 1].map_uri == seg.map_uri && new_segs[seg_idx + 1].byte_range_len == 0u64 {
-                            let next_url = bs_hls.resolve_url(playlist_url, new_segs[seg_idx + 1].uri)
-                            if bs_win.StreamIo.prefetch_start(next_url) {
-                                prefetched = true
-                                prefetched_idx = (seg_idx + 1).to_i64()
-                            }
-                        }
                         let streamed = stream_url_with_retry(
                             seg_url,
                             br_hdr,
@@ -1363,6 +1382,200 @@ priv fn stream_hls_loop(
             log_info(opts.quiet, "[bloodstream] VOD finished (${segments_sent} segments).")
             break
         }
+    }
+
+    if (sink_kind == 1u32 || sink_kind == 3u32) && sink_handle > 0i64 {
+        bs_win.StreamIo.close_player(sink_handle)
+    } else if sink_kind == 2u32 && sink_handle > 0i64 {
+        bs_win.StreamIo.http_close(sink_handle)
+    }
+    if listen_handle > 0i64 {
+        bs_win.StreamIo.http_close(listen_handle)
+    }
+    if record_handle > 0i64 {
+        bs_win.StreamIo.close_player(record_handle)
+    }
+    0u8
+}
+
+priv fn stream_dash_loop(
+    mpd_url: str,
+    opts: CliOptions,
+) -> u8 needs { std.sys.Stdio, bs_win.HttpClient, bs_win.StreamIo } {
+    let sink_kind: u32 = 0u32
+    let sink_handle: i64 = 0i64
+    let listen_handle: i64 = 0i64
+    let record_handle: i64 = 0i64
+
+    if opts.mode == .Player {
+        sink_kind = 1u32
+        let cmdline = build_player_cmdline(opts.player, opts.player_args)
+        log_info(opts.quiet, "[bloodstream] Launching player: ${cmdline}")
+        let h = bs_win.StreamIo.spawn_player(cmdline) catch {
+            bs_win.OsError.Win32 { code } => {
+                bs_win.StreamIo.log_err("[bloodstream] Failed to start player (Win32 error ${code})")
+                return 1u8
+            }
+            bs_win.OsError.InvalidUtf8 => return 1u8
+        }
+        sink_handle = h
+    } else if opts.mode == .ExternalHttp {
+        sink_kind = 2u32
+        let ls = bs_win.StreamIo.http_listen(opts.http_interface, opts.http_port) catch {
+            bs_win.OsError.Win32 { code } => {
+                bs_win.StreamIo.log_err("[bloodstream] Failed to bind HTTP server (Win32 ${code})")
+                return 1u8
+            }
+            bs_win.OsError.InvalidUtf8 => return 1u8
+        }
+        let url_line = "[cli][info] Starting server, access with one of:\n[cli][info]  http://${opts.http_interface}:${opts.http_port}/\n"
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(url_line).view_of()) catch {
+            std.sys.IoError { .. } => {
+                bs_win.StreamIo.log_err("[cli][info]  http://${opts.http_interface}:${opts.http_port}/")
+            }
+        }
+        let cs = if opts.http_continuous {
+            listen_handle = ls
+            bs_win.StreamIo.http_accept_keep_listening(ls) catch {
+                bs_win.OsError.Win32 { .. } => { bs_win.StreamIo.http_close(ls); return 1u8 }
+                bs_win.OsError.InvalidUtf8 => { bs_win.StreamIo.http_close(ls); return 1u8 }
+            }
+        } else {
+            bs_win.StreamIo.http_accept_stream(ls) catch {
+                bs_win.OsError.Win32 { .. } => return 1u8
+                bs_win.OsError.InvalidUtf8 => return 1u8
+            }
+        }
+        sink_handle = cs
+    } else if opts.mode == .File {
+        sink_kind = 3u32
+        let fh = bs_win.StreamIo.open_output_file(opts.output_path, opts.force_overwrite) catch {
+            bs_win.OsError.Win32 { code } => {
+                bs_win.StreamIo.log_err("[bloodstream] Failed to open output file ${opts.output_path} (Win32 ${code})")
+                return 1u8
+            }
+            bs_win.OsError.InvalidUtf8 => return 1u8
+        }
+        log_info(opts.quiet, "[bloodstream] Recording to ${opts.output_path}")
+        sink_handle = fh
+    }
+
+    if !opts.record_path.is_empty() && opts.mode != .File {
+        let rh = bs_win.StreamIo.open_output_file(opts.record_path, opts.force_overwrite) catch {
+            bs_win.OsError.Win32 { code } => {
+                bs_win.StreamIo.log_err("[bloodstream] Failed to open record file ${opts.record_path} (Win32 ${code})")
+                return 1u8
+            }
+            bs_win.OsError.InvalidUtf8 => return 1u8
+        }
+        record_handle = rh
+    }
+
+    let next_min_seq: u64 = 0u64
+    let initialized = false
+    let sent_init_uri = ""
+    let segments_sent: u64 = 0u64
+    let streamed_ms: u64 = 0u64
+    let max_duration_ms = opts.duration_secs * 1000u64
+    let consecutive_errors: u64 = 0u64
+
+    while true {
+        let resp = bs_win.HttpClient.get_text(mpd_url, "") catch {
+            bs_win.OsError.Win32 { .. } => {
+                consecutive_errors += 1
+                if consecutive_errors >= 10 { break }
+                bs_win.StreamIo.sleep_ms(1000u32)
+                continue
+            }
+            bs_win.OsError.InvalidUtf8 => break
+        }
+        if resp.status != 200u32 {
+            consecutive_errors += 1
+            if consecutive_errors >= 10 { break }
+            bs_win.StreamIo.sleep_ms(1000u32)
+            continue
+        }
+        let pl = bs_dash.parse_segment_timeline_mpd(mpd_url, resp.body, "") catch {
+            e => {
+                consecutive_errors += 1
+                bs_win.StreamIo.log_err("[bloodstream:dash] Manifest parse error: ${e}")
+                if consecutive_errors >= 10 { break }
+                bs_win.StreamIo.sleep_ms(1000u32)
+                continue
+            }
+        }
+        consecutive_errors = 0u64
+
+        if !initialized && !pl.segments.is_empty() {
+            if pl.is_live {
+                let edge = opts.hls_live_edge
+                let start_idx = if pl.segments.len() > edge { pl.segments.len() - edge } else { 0u64 }
+                next_min_seq = pl.segments[start_idx].seq
+            } else {
+                next_min_seq = pl.segments[0].seq
+            }
+            initialized = true
+        }
+
+        let stop_now = false
+        let seg_idx: u64 = 0u64
+        while seg_idx < pl.segments.len() {
+            let seg = pl.segments[seg_idx]
+            if seg.seq < next_min_seq {
+                seg_idx += 1u64
+                continue
+            }
+            let sink_rc: i64 = 1i64
+            if !pl.init_uri.is_empty() && pl.init_uri != sent_init_uri {
+                let irc = stream_url_with_retry(pl.init_uri, "", sink_kind, sink_handle, record_handle, opts.segment_attempts)
+                if irc == -1i64 || irc == -4i64 {
+                    sink_rc = irc
+                } else if irc > 0i64 {
+                    sent_init_uri = pl.init_uri.clone()
+                }
+            }
+            if sink_rc > 0i64 {
+                let rc = stream_url_with_retry(seg.uri, "", sink_kind, sink_handle, record_handle, opts.segment_attempts)
+                if rc == -1i64 || rc == -4i64 {
+                    sink_rc = rc
+                }
+            }
+            if sink_rc == -4i64 {
+                bs_win.StreamIo.log_err("[bloodstream] Recording file write failed, exiting.")
+                stop_now = true
+                break
+            }
+            if sink_rc == -1i64 {
+                if opts.http_continuous && listen_handle > 0i64 {
+                    bs_win.StreamIo.http_close(sink_handle)
+                    let next_cs = bs_win.StreamIo.http_accept_keep_listening(listen_handle) catch {
+                        bs_win.OsError.Win32 { .. } => { stop_now = true; break }
+                        bs_win.OsError.InvalidUtf8 => { stop_now = true; break }
+                    }
+                    sink_handle = next_cs
+                    sent_init_uri = ""
+                    continue
+                }
+                stop_now = true
+                break
+            }
+            next_min_seq = seg.seq + 1u64
+            segments_sent += 1u64
+            streamed_ms += seg.duration_ms
+            seg_idx += 1u64
+            if opts.max_segments > 0 && segments_sent >= opts.max_segments {
+                stop_now = true
+                break
+            }
+            if max_duration_ms > 0 && streamed_ms >= max_duration_ms {
+                stop_now = true
+                break
+            }
+        }
+        if stop_now || !pl.is_live {
+            break
+        }
+        bs_win.StreamIo.sleep_ms(pl.min_update_ms.to_u32())
     }
 
     if (sink_kind == 1u32 || sink_kind == 3u32) && sink_handle > 0i64 {
@@ -1636,6 +1849,9 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     }
 
     log_info(opts.quiet, "[bloodstream:${plugin_label(kind)}] Opening [${chosen.name}, ${chosen.bandwidth / 1000} kbps]")
+    if kind == .Dash && bs_dash.is_dash_url(chosen.uri) {
+        return stream_dash_loop(chosen.uri, opts)
+    }
     if kind == .HttpStream || is_http_stream_url(chosen.uri) {
         return stream_progressive_url(chosen.uri, opts)
     }

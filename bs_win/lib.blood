@@ -37,6 +37,8 @@ pub extern service WinNative {
     fn http_stream_url(url: [u8], range_hdr: [u8], sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64 = "bs_http_stream_url"
     fn prefetch_start(url: [u8]) -> i32 = "bs_prefetch_start"
     fn prefetch_flush(sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64 = "bs_prefetch_flush"
+    fn prefetch_start_slot(slot: u32, url: [u8]) -> i32 = "bs_prefetch_start_slot"
+    fn prefetch_flush_slot(slot: u32, sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64 = "bs_prefetch_flush_slot"
     fn aes128_cbc_decrypt(
         key: [u8],
         iv: [u8],
@@ -70,6 +72,8 @@ pub service StreamIo {
     fn stream_url_to_sink(url: str, range_hdr: str, sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64
     fn prefetch_start(url: str) -> bool
     fn prefetch_flush(sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64
+    fn prefetch_start_slot(slot: u32, url: str) -> bool
+    fn prefetch_flush_slot(slot: u32, sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64
     fn aes128_cbc_decrypt(key: [u8], iv: [u8], ciphertext: [u8], mut out_buf: Vec<u8>) -> i64
     fn open_output_file(path: str, overwrite: bool) -> i64 fails { OsError }
     fn run_player_direct(cmdline: str) -> i32
@@ -235,6 +239,15 @@ pub layer WinStreamIo: StreamIo needs { WinNative } {
 
     fn prefetch_flush(sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64 {
         WinNative.prefetch_flush(sink_kind, sink_handle, record_handle)
+    }
+
+    fn prefetch_start_slot(slot: u32, url: str) -> bool {
+        let u = std.bytes.of_str(url)
+        WinNative.prefetch_start_slot(slot, u.view_of()) != 0i32
+    }
+
+    fn prefetch_flush_slot(slot: u32, sink_kind: u32, sink_handle: i64, record_handle: i64) -> i64 {
+        WinNative.prefetch_flush_slot(slot, sink_kind, sink_handle, record_handle)
     }
 
     fn aes128_cbc_decrypt(key: [u8], iv: [u8], ciphertext: [u8], mut out_buf: Vec<u8>) -> i64 {
