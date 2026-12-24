@@ -94,6 +94,26 @@ pub fn segment_iv(iv_hex: str, seq: u64) -> Vec<u8> {
     out
 }
 
+priv fn parse_byte_range_spec(raw: str) -> (u64, Option<u64>) fails { HlsError } {
+    let spec = raw.trim()
+    let at_pos = spec.find("@") catch { NotFound { .. } => spec.len() }
+    let br_len = std.num.parse_u64(spec[0..at_pos].trim()) catch {
+        std.Malformed { .. } => fail .InvalidByteRange
+        std.Overflow { .. } => fail .InvalidByteRange
+    }
+    if br_len == 0u64 {
+        fail .InvalidByteRange
+    }
+    if at_pos < spec.len() {
+        let br_off = std.num.parse_u64(spec[(at_pos + 1)..spec.len()].trim()) catch {
+            std.Malformed { .. } => fail .InvalidByteRange
+            std.Overflow { .. } => fail .InvalidByteRange
+        }
+        return (br_len, .Some(br_off))
+    }
+    (br_len, .None)
+}
+
 /// Formats an HTTP `Range:` header for an `#EXT-X-BYTERANGE` segment (empty when `length == 0`).
 pub fn format_byte_range_header(length: u64, offset: u64) -> str {
     if length == 0u64 {
@@ -478,52 +498,27 @@ pub fn parse_media_playlist(text: str) -> MediaPlaylist fails { HlsError } {
         } else if line.starts_with("#EXT-X-ENDLIST") {
             is_endlist = true
         } else if line.starts_with("#EXT-X-BYTERANGE:") {
-            let spec = line[17..line.len()].trim()
-            let at_pos = spec.find("@") catch { NotFound { .. } => spec.len() }
-            let br_len = std.num.parse_u64(spec[0..at_pos].trim()) catch {
-                std.Malformed { .. } => fail .InvalidByteRange
-                std.Overflow { .. } => fail .InvalidByteRange
-            }
-            if br_len == 0u64 {
-                fail .InvalidByteRange
-            }
-            if at_pos < spec.len() {
-                let br_off = std.num.parse_u64(spec[(at_pos + 1)..spec.len()].trim()) catch {
-                    std.Malformed { .. } => fail .InvalidByteRange
-                    std.Overflow { .. } => fail .InvalidByteRange
-                }
-                pending_br_off = br_off
-                pending_br_has_off = true
-            } else {
-                pending_br_off = 0u64
-                pending_br_has_off = false
-            }
+            let (br_len, br_off_opt) = parse_byte_range_spec(line[17..line.len()])?
             pending_br_len = br_len
+            match br_off_opt {
+                .Some(br_off) => {
+                    pending_br_off = br_off
+                    pending_br_has_off = true
+                }
+                .None => {
+                    pending_br_off = 0u64
+                    pending_br_has_off = false
+                }
+            }
         } else if line.starts_with("#EXT-X-MAP:") {
             let attrs = line[11..line.len()]
             map_uri = find_attr(attrs, "URI") ?? ""
             map_br_len = 0u64
             map_br_off = 0u64
             if find_attr(attrs, "BYTERANGE") is .Some(raw_br) {
-                let spec = raw_br.trim()
-                let at_pos = spec.find("@") catch { NotFound { .. } => spec.len() }
-                let parsed_len = std.num.parse_u64(spec[0..at_pos].trim()) catch {
-                    std.Malformed { .. } => fail .InvalidByteRange
-                    std.Overflow { .. } => fail .InvalidByteRange
-                }
-                if parsed_len == 0u64 {
-                    fail .InvalidByteRange
-                }
-                let parsed_off = if at_pos < spec.len() {
-                    std.num.parse_u64(spec[(at_pos + 1)..spec.len()].trim()) catch {
-                        std.Malformed { .. } => fail .InvalidByteRange
-                        std.Overflow { .. } => fail .InvalidByteRange
-                    }
-                } else {
-                    0u64
-                }
+                let (parsed_len, parsed_off_opt) = parse_byte_range_spec(raw_br)?
                 map_br_len = parsed_len
-                map_br_off = parsed_off
+                map_br_off = parsed_off_opt ?? 0u64
             }
         } else if line.starts_with("#EXT-X-KEY:") {
             let attrs = line[11..line.len()]
