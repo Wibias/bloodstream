@@ -111,11 +111,16 @@ pub fn parse_vod_playback_token(json_text: str) -> PlaybackToken fails { TwitchE
     parse_token_field(json_text, "videoPlaybackAccessToken")?
 }
 
-pub fn build_usher_url(channel: str, tok: PlaybackToken, low_latency: bool) -> str {
+pub fn build_usher_url(channel: str, tok: PlaybackToken, low_latency: bool, supported_codecs: str) -> str {
     let enc_tok = bs_hls.url_encode(tok.value)
     let enc_sig = bs_hls.url_encode(tok.signature)
     let fb = if low_latency { "true" } else { "false" }
-    "https://usher.ttvnw.net/api/channel/hls/${channel}.m3u8?allow_source=true&allow_audio_only=true&fast_bread=${fb}&player_backend=mediaplayer&playlist_include_framerate=true&reassignments_supported=true&sig=${enc_sig}&token=${enc_tok}&p=424242"
+    let codecs_param = if supported_codecs.trim().is_empty() {
+        ""
+    } else {
+        "&supported_codecs=${bs_hls.url_encode(supported_codecs.trim())}"
+    }
+    "https://usher.ttvnw.net/api/channel/hls/${channel}.m3u8?allow_source=true&allow_audio_only=true&fast_bread=${fb}&player_backend=mediaplayer&playlist_include_framerate=true&reassignments_supported=true${codecs_param}&sig=${enc_sig}&token=${enc_tok}&p=424242"
 }
 
 pub fn build_vod_usher_url(vod_id: str, tok: PlaybackToken) -> str {
@@ -166,11 +171,12 @@ pub fn fetch_variants(
     input: str,
     oauth_token: str,
     low_latency: bool,
+    supported_codecs: str,
 ) -> Vec<bs_hls.StreamVariant> needs { bs_win.HttpClient } fails { TwitchError } {
     let url = match parse_target(input)? {
         .Live { channel } => {
             let tok = fetch_playback_token(channel, oauth_token)?
-            build_usher_url(channel, tok, low_latency)
+            build_usher_url(channel, tok, low_latency, supported_codecs)
         }
         .Vod { id } => {
             let tok = fetch_vod_playback_token(id, oauth_token)?

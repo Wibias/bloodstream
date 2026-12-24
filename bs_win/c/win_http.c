@@ -377,12 +377,14 @@ void bs_http_server_close(int64_t handle) {
 }
 
 // sink_kind: 0 = stdout_bin, 1 = player stdin pipe, 2 = loopback HTTP socket, 3 = output file handle.
+// record_handle: optional secondary file handle (>0) that receives a mirrored copy of every chunk.
 // Returns: >0 bytes streamed, 0 on non-200 HTTP, -1 on sink disconnected, -2 on network error.
 
 int64_t bs_http_stream_url(
     const uint8_t *url, size_t url_len,
     uint32_t sink_kind,
-    int64_t sink_handle
+    int64_t sink_handle,
+    int64_t record_handle
 ) {
     wchar_t *wurl = utf8_to_wide(url, url_len);
     if (!wurl) return -2;
@@ -466,6 +468,12 @@ int64_t bs_http_stream_url(
             result = -1;
             goto cleanup;
         }
+        if (record_handle > 0) {
+            if (!bs_pipe_write(record_handle, chunk, (size_t)read_now)) {
+                result = -1;
+                goto cleanup;
+            }
+        }
         total += (int64_t)read_now;
     }
     result = total;
@@ -524,7 +532,7 @@ int32_t bs_prefetch_start(const uint8_t *url, size_t url_len) {
     return g_prefetch.thread ? 1 : 0;
 }
 
-int64_t bs_prefetch_flush(uint32_t sink_kind, int64_t sink_handle) {
+int64_t bs_prefetch_flush(uint32_t sink_kind, int64_t sink_handle, int64_t record_handle) {
     if (!g_prefetch.thread) return -2;
     WaitForSingleObject(g_prefetch.thread, INFINITE);
     CloseHandle(g_prefetch.thread);
@@ -539,6 +547,9 @@ int64_t bs_prefetch_flush(uint32_t sink_kind, int64_t sink_handle) {
         ok = bs_pipe_write(sink_handle, g_prefetch.buf, (size_t)g_prefetch.bytes);
     } else {
         ok = bs_http_server_send(sink_handle, g_prefetch.buf, (size_t)g_prefetch.bytes);
+    }
+    if (ok && record_handle > 0) {
+        ok = bs_pipe_write(record_handle, g_prefetch.buf, (size_t)g_prefetch.bytes);
     }
     return ok ? g_prefetch.bytes : -1;
 }
