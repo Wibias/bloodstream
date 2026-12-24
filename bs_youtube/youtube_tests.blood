@@ -17,3 +17,15 @@ test "extract_hls_manifest_url and canonical video id parse watch HTML" {
     assert url == "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/123&id=abc/file/index.m3u8"
     assert extract_canonical_video_id(html) == .Some("53SxFKpbKDE")
 }
+
+test "extract_vod_variants parses muxed formats and paired adaptiveFormats" {
+    let payload = r#"{"streamingData":{"formats":[{"url":"https:\/\/rr1.googlevideo.com\/videoplayback?id=1\u0026itag=22","mimeType":"video/mp4; codecs=\"avc1\"","bitrate":1500000,"width":1280,"height":720,"fps":30,"qualityLabel":"720p"}],"adaptiveFormats":[{"url":"https:\/\/rr1.googlevideo.com\/videoplayback?id=1\u0026itag=299","mimeType":"video/mp4; codecs=\"avc1\"","bitrate":4500000,"width":1920,"height":1080,"fps":60,"qualityLabel":"1080p60"},{"url":"https:\/\/rr1.googlevideo.com\/videoplayback?id=1\u0026itag=140","mimeType":"audio/mp4; codecs=\"mp4a\"","bitrate":128000}]}}"#
+    let vars = extract_vod_variants(payload)?
+    assert vars.len() == 3
+    assert vars[0].name == "1080p60"
+    assert vars[0].uri == "https://rr1.googlevideo.com/videoplayback?id=1&itag=299"
+    assert vars[0].audio_uri == "https://rr1.googlevideo.com/videoplayback?id=1&itag=140"
+    assert vars[1].is_audio_only
+    assert vars[2].name == "720p"
+    assert vars[2].audio_uri == ""
+}

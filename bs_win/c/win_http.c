@@ -47,6 +47,10 @@ static HINTERNET get_session(void) {
         if (g_session) {
             int t = g_timeout_ms > 0 ? g_timeout_ms : 20000;
             WinHttpSetTimeouts(g_session, t, t, t, t);
+#ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
+            DWORD http_proto = WINHTTP_PROTOCOL_FLAG_HTTP2;
+            WinHttpSetOption(g_session, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http_proto, sizeof(http_proto));
+#endif
         }
     }
     return g_session;
@@ -523,6 +527,8 @@ cleanup:
     return result;
 }
 
+#define BS_PREFETCH_SLOTS 4
+
 typedef struct {
     char *url;
     size_t url_len;
@@ -533,7 +539,7 @@ typedef struct {
     HANDLE thread;
 } PrefetchJob;
 
-static PrefetchJob g_prefetch = {0};
+static PrefetchJob g_prefetch_slots[BS_PREFETCH_SLOTS] = {0};
 
 static DWORD WINAPI prefetch_worker(LPVOID arg) {
     PrefetchJob *job = (PrefetchJob *)arg;
@@ -548,54 +554,66 @@ static DWORD WINAPI prefetch_worker(LPVOID arg) {
     return 0;
 }
 
-int32_t bs_prefetch_start(const uint8_t *url, size_t url_len) {
-    if (g_prefetch.thread) {
-        WaitForSingleObject(g_prefetch.thread, INFINITE);
-        CloseHandle(g_prefetch.thread);
-        g_prefetch.thread = NULL;
+int32_t bs_prefetch_start_slot(uint32_t slot, const uint8_t *url, size_t url_len) {
+    if (slot >= BS_PREFETCH_SLOTS) return 0;
+    PrefetchJob *job = &g_prefetch_slots[slot];
+    if (job->thread) {
+        WaitForSingleObject(job->thread, INFINITE);
+        CloseHandle(job->thread);
+        job->thread = NULL;
     }
-    if (!g_prefetch.buf) {
-        g_prefetch.cap = 4 * 1024 * 1024;
-        g_prefetch.buf = (uint8_t *)malloc(g_prefetch.cap);
-        if (!g_prefetch.buf) return 0;
+    if (!job->buf) {
+        job->cap = 4 * 1024 * 1024;
+        job->buf = (uint8_t *)malloc(job->cap);
+        if (!job->buf) return 0;
     }
-    free(g_prefetch.url);
-    g_prefetch.url = (char *)malloc(url_len + 1);
-    if (!g_prefetch.url) return 0;
-    memcpy(g_prefetch.url, url, url_len);
-    g_prefetch.url[url_len] = '\0';
-    g_prefetch.url_len = url_len;
-    g_prefetch.bytes = -1;
-    g_prefetch.status = 0;
-    g_prefetch.thread = CreateThread(NULL, 0, prefetch_worker, &g_prefetch, 0, NULL);
-    return g_prefetch.thread ? 1 : 0;
+    free(job->url);
+    job->url = (char *)malloc(url_len + 1);
+    if (!job->url) return 0;
+    memcpy(job->url, url, url_len);
+    job->url[url_len] = '\0';
+    job->url_len = url_len;
+    job->bytes = -1;
+    job->status = 0;
+    job->thread = CreateThread(NULL, 0, prefetch_worker, job, 0, NULL);
+    return job->thread ? 1 : 0;
 }
 
-int64_t bs_prefetch_flush(uint32_t sink_kind, int64_t sink_handle, int64_t record_handle) {
-    if (!g_prefetch.thread) return -2;
-    WaitForSingleObject(g_prefetch.thread, INFINITE);
-    CloseHandle(g_prefetch.thread);
-    g_prefetch.thread = NULL;
-    if (g_prefetch.status != 200 || g_prefetch.bytes <= 0) {
+int64_t bs_prefetch_flush_slot(uint32_t slot, uint32_t sink_kind, int64_t sink_handle, int64_t record_handle) {
+    if (slot >= BS_PREFETCH_SLOTS) return -2;
+    PrefetchJob *job = &g_prefetch_slots[slot];
+    if (!job->thread) return -2;
+    WaitForSingleObject(job->thread, INFINITE);
+    CloseHandle(job->thread);
+    job->thread = NULL;
+    if (job->status != 200 || job->bytes <= 0) {
         return 0;
     }
     int32_t ok = 0;
     if (sink_kind == 0) {
-        ok = bs_stdout_write_bin(g_prefetch.buf, (size_t)g_prefetch.bytes);
+        ok = bs_stdout_write_bin(job->buf, (size_t)job->bytes);
     } else if (sink_kind == 1 || sink_kind == 3) {
-        ok = bs_pipe_write(sink_handle, g_prefetch.buf, (size_t)g_prefetch.bytes);
+        ok = bs_pipe_write(sink_handle, job->buf, (size_t)job->bytes);
     } else {
-        ok = bs_http_server_send(sink_handle, g_prefetch.buf, (size_t)g_prefetch.bytes);
+        ok = bs_http_server_send(sink_handle, job->buf, (size_t)job->bytes);
     }
     if (!ok) {
         return -1;
     }
     if (record_handle > 0) {
-        if (!bs_pipe_write(record_handle, g_prefetch.buf, (size_t)g_prefetch.bytes)) {
+        if (!bs_pipe_write(record_handle, job->buf, (size_t)job->bytes)) {
             return -4;
         }
     }
-    return g_prefetch.bytes;
+    return job->bytes;
+}
+
+int32_t bs_prefetch_start(const uint8_t *url, size_t url_len) {
+    return bs_prefetch_start_slot(0, url, url_len);
+}
+
+int64_t bs_prefetch_flush(uint32_t sink_kind, int64_t sink_handle, int64_t record_handle) {
+    return bs_prefetch_flush_slot(0, sink_kind, sink_handle, record_handle);
 }
 
 int64_t bs_aes128_cbc_decrypt(

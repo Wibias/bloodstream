@@ -216,4 +216,9 @@ test "detect_plugin and normalize_http_stream_url support httpstream and direct 
     assert detect_plugin("https://clips.twitch.tv/AwkwardHelplessSalamanderSwiftRage", .Auto) == .Twitch
     assert normalize_http_stream_url("httpstream://cdn.example.com/a.mp4") == "https://cdn.example.com/a.mp4"
     assert normalize_http_stream_url("httpstream://http://127.0.0.1:8080/live.ts") == "http://127.0.0.1:8080/live.ts"
+    assert compute_prefetch_window(1) == 0
+    assert compute_prefetch_window(2) == 1
+    assert compute_prefetch_window(3) == 2
+    assert compute_prefetch_window(5) == 4
+    assert compute_prefetch_window(16) == 4
 }
