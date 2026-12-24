@@ -88,6 +88,27 @@ test "parse_media_playlist detects ENDLIST VODs and AES-128 keys" {
     assert (try parse_media_playlist(bad_first)).is_err()
     let bad_diff_uri = "#EXTM3U\n#EXT-X-VERSION:4\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:1024@512\na.ts\n#EXTINF:6.0,\n#EXT-X-BYTERANGE:2048\nb.ts\n"
     assert (try parse_media_playlist(bad_diff_uri)).is_err()
+
+    let llhls = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:50\n#EXTINF:2.0,\nseg50.m4s\n#EXT-X-PART:DURATION=0.500,URI=\"part51.0.m4s\",BYTERANGE=\"512@128\"\n"
+    let lpl = parse_media_playlist(llhls)?
+    assert lpl.segments.len() == 2
+    assert lpl.segments[1].is_prefetch
+    assert lpl.segments[1].uri == "part51.0.m4s"
+    assert lpl.segments[1].duration_ms == 500
+    assert lpl.segments[1].byte_range_len == 512
+    assert lpl.segments[1].byte_range_offset == 128
+    let normal_only = filter_live_segments(lpl.segments.view_of(), SegmentFilter {
+        skip_ads: true,
+        min_seq: 50,
+        include_prefetch: false,
+    })
+    assert normal_only.len() == 1
+    let with_parts = filter_live_segments(lpl.segments.view_of(), SegmentFilter {
+        skip_ads: true,
+        min_seq: 50,
+        include_prefetch: true,
+    })
+    assert with_parts.len() == 2
 }
 
 test "select_variant walks Streamlink comma fallback lists" {

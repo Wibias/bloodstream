@@ -585,6 +585,43 @@ pub fn parse_media_playlist(text: str) -> MediaPlaylist fails { HlsError } {
                 })
                 next_seq += 1
             }
+        } else if line.starts_with("#EXT-X-PART:") {
+            let attrs = line[12..line.len()]
+            if find_attr(attrs, "URI") is .Some(uri_raw) {
+                let uri = uri_raw.trim()
+                if !uri.is_empty() {
+                    let dur_ms = match find_attr(attrs, "DURATION") {
+                        .Some(d) => parse_decimal_ms(d)
+                        .None => 500u64
+                    }
+                    let part_br_len: u64 = 0u64
+                    let part_br_off: u64 = 0u64
+                    if find_attr(attrs, "BYTERANGE") is .Some(raw_br) {
+                        let (plen, poff_opt) = parse_byte_range_spec(raw_br)?
+                        part_br_len = plen
+                        part_br_off = poff_opt ?? 0u64
+                    }
+                    let ad = in_scte_ad || in_daterange_ad || is_ad_uri(uri)
+                    if ad {
+                        has_ad_break = true
+                    }
+                    segments.push(MediaSegment {
+                        seq: next_seq,
+                        duration_ms: dur_ms,
+                        uri: uri.clone(),
+                        is_ad: ad,
+                        is_prefetch: true,
+                        key_uri: key_uri.clone(),
+                        key_iv: key_iv.clone(),
+                        map_uri: map_uri.clone(),
+                        map_byte_range_len: map_br_len,
+                        map_byte_range_offset: map_br_off,
+                        byte_range_len: part_br_len,
+                        byte_range_offset: part_br_off,
+                    })
+                    next_seq += 1
+                }
+            }
         } else if line.starts_with("#EXTINF:") {
             let body = line[8..line.len()]
             let comma = body.find(",") catch {
