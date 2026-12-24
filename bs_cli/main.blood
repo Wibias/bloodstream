@@ -171,6 +171,7 @@ pub fn is_http_stream_url(input: str) -> bool {
         || clean.ends_with(".m4v")
         || clean.ends_with(".mp3")
         || clean.ends_with(".aac")
+        || clean.contains("googlevideo.com/videoplayback")
 }
 
 pub fn normalize_http_stream_url(input: str) -> str {
